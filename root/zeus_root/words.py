@@ -2,7 +2,7 @@
 of the sitting, and the owner compares the two. The same words mean that root holds the very keys the phone made.
 
 SHA-256 over `zeus-root/words/v1\\n` and the canonical JSON of {"sitting", "keys": [{"action", "alg", "credentialId",
-"publicKey"}, ...]}, the keys in the order of their action ids; five times 11 bits, from the front, each a line of
+"publicKey", "userId"}, ...]}, the keys in the order of their action ids; five times 11 bits, from the front, each a line of
 words.txt (2048 words, the page has the same file).
 """
 import hashlib
@@ -11,7 +11,7 @@ import pkgutil
 from . import canon
 
 COUNT, BITS = 5, 11
-FIELDS = ("action", "alg", "credentialId", "publicKey")
+FIELDS = ("action", "alg", "credentialId", "publicKey", "userId")
 
 
 def word_list():
@@ -22,7 +22,8 @@ def word_list():
 
 
 def check_words(sitting, keys):
-    """keys: rows with at least FIELDS, as the page sent them (base64url text)."""
+    """keys: rows with at least FIELDS (base64url text): what the page sent, and the user handle root gave for it, so that
+    a gate that changed one on the way shows too."""
     rows = sorted(({f: k[f] for f in FIELDS} for k in keys), key=lambda k: k["action"])
     digest = hashlib.sha256(b"zeus-root/words/v1\n" + canon.canonical({"sitting": sitting, "keys": rows})).digest()
     n, words = int.from_bytes(digest, "big"), word_list()

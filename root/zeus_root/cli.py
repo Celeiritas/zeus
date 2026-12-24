@@ -5,16 +5,18 @@ On {{SERVER}} it runs as root from root-owned files (`/usr/bin/python3 -I`). Bef
 environment to PATH alone (plan v2, finding 7: sudo can pass TZ, OPENSSL_CONF and more), refuses unless it runs as root,
 and builds the one Ctx from constants (Ctx.system()). Tests pass their own Ctx and keep their environment.
 
-Exit codes: 0 done (a refusal is an answer, not an error) · 1 failed, or an owner's command that changed nothing (not
-root, not installed, a state file that does not read back, root's own files broken for a tick or boot, lib/lock held
-elsewhere, a question not answered with yes, a log with problems) · 2 usage. A `run` that failed waits ctx.fail_pause_s
+Exit codes: 0 done (a refusal is an answer, not an error) · 1 failed, or an owner's command that did not end well (it
+says what it changed; not root, not installed, a state file that does not read back, root's own files broken for a tick
+or boot, lib/lock held elsewhere, a question not answered with yes, a log with problems) · 2 usage. A `run` that failed waits ctx.fail_pause_s
 first: its path unit starts it again at once while the inbox is not empty, and that unit has no start limit (one would
 stop every root action until somebody restarts it), so the pause is what keeps a start that fails every time from
 spinning.
 """
 import contextlib
 import os
+import signal
 import sys
+import threading
 import time
 
 from . import __version__, logs
@@ -86,14 +88,25 @@ def _owner(ctx, cmd, args):
     from . import commands, enroll, state
     calls = {"enroll": enroll.enroll, "keys": commands.keys, "revoke": commands.revoke, "rebind": commands.rebind,
              "pause": commands.pause, "resume": commands.resume, "verify-log": commands.verify_log}
+    say = ctx.tell if cmd in ("enroll", "revoke", "rebind") else print       # what is judged stands where it is asked
+    old = {}
+    if threading.current_thread() is threading.main_thread():     # a closed terminal or a kill still closes the window
+        old = {s: signal.signal(s, _interrupt) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        return calls[cmd](ctx, args, print)
+        return calls[cmd](ctx, args, say)
     except (enroll.NoSitting, NoTerminal) as e:
         _say(str(e))
     except state.Busy as e:
         _say("%s; try again in a moment" % e)
     except KeyboardInterrupt:
-        _say("stopped")
+        _say("stopped; `zeus-root keys` shows what is registered")
     except Exception as e:
         _say("%s failed: %s: %s" % (cmd, type(e).__name__, e))
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
     return 1
+
+
+def _interrupt(signum, frame):
+    raise KeyboardInterrupt

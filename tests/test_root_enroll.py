@@ -111,6 +111,7 @@ class EnrollCase(unittest.TestCase):
             headers = {"X_Forwarded_For": ip, "Tailscale_User_Login": login}
             status, window = self.gate.call("enrol", **headers)
             self.assertEqual(status, 200, window)
+            self.users = {a["action"]: a["userId"] for a in window["actions"]}
             body = {"sitting": window["sitting"], "code": code or self.desk.code(), "label": label,
                     "keys": [self.phone.key(a["action"], window["sitting"], **key) for a in window["actions"]]}
             if change:
@@ -119,6 +120,10 @@ class EnrollCase(unittest.TestCase):
             status, answer = self.gate.call("enrol", body, **headers)
             self.assertEqual(status, want, answer)
         return step
+
+    def phone_words(self):
+        """The five words as the page makes them: from its keys and the user handles the gate gave it."""
+        return words.check_words(self.body["sitting"], [dict(k, userId=self.users[k["action"]]) for k in self.body["keys"]])
 
     def nothing_written(self):
         self.assertEqual((config.load_keys(self.ctx), config.load_owners(self.ctx)), ({}, []))
@@ -139,7 +144,7 @@ class SittingTest(EnrollCase):
         for k in keys.values():
             self.assertEqual((k.node_id, k.node_name, k.login, k.label, k.be, k.claim, k.revoked),
                              ("nTEST1CNTRL", "phone", "owner@example.com", "My phone", True, "synced", None))
-            self.assertEqual(k.words, " ".join(words.check_words(self.body["sitting"], self.body["keys"])))
+            self.assertEqual(k.words, " ".join(self.phone_words()))
         self.assertEqual(len({k.user for k in keys.values()}), len(self.actions))
         self.assertEqual(config.load_owners(self.ctx), ["owner@example.com"])
         for name, mode in (("keys.json", 0o640), ("owners.json", 0o640), ("labels.json", 0o644)):
@@ -180,7 +185,8 @@ class SittingTest(EnrollCase):
             self.assertIn(text, self.desk.text)
         self.assertIn("these %d keys" % len(self.actions), self.desk.asked[1])
         self.assertIn("exactly these words", self.desk.asked[2])
-        self.assertIn("  ".join(words.check_words(self.body["sitting"], self.body["keys"])), self.desk.text)
+        self.assertIn("  ".join(self.phone_words()), self.desk.text)
+        self.assertIn("(nTEST1CNTRL)", self.desk.text)
 
     def test_only_a_typed_yes_counts(self):
         for answers in (("", "no"), ("", ""), ("", "y"), ("", "yes", "no"), ("", "yes", ""), ("", "yes", "yes please")):
@@ -216,7 +222,7 @@ class SittingTest(EnrollCase):
             w = json.loads((self.ctx.run / "enrol-window.json").read_text())
             rec = {"type": "enrol", "sitting": w["sitting"], "code": self.desk.code(), "label": "x",
                    "keys": [self.phone.key(a["action"], w["sitting"]) for a in w["actions"]],
-                   "seen": {"login": "owner@example.com", "node": "phone", "node_id": "n1", "ip": PHONE_IP}}
+                   "seen": {"login": "owner@example.com", "node": "phone", "node_id": "nTEST1CNTRL", "ip": PHONE_IP}}
             (self.ctx.run / "enrol" / "x").write_text(json.dumps(rec))
         self.assertIn("ten minutes", self.sitting(past_the_gate))
         self.assertIn("its login is not an owner", self.desk.text)
@@ -323,6 +329,106 @@ class RefusedTest(EnrollCase):
         self.assertIn("too many tries", self.sitting(*[write(i, "n%d" % (i % 4)) for i in range(20)]))
         self.nothing_written()
 
+    def test_a_gate_that_floods_the_folder(self):
+        """Root's lock is held for a bounded look at a time, whatever lies there, and every entry counts as a try."""
+        d = self.ctx.run / "enrol"
+        for i in range(200):
+            os.symlink("/etc/passwd", d / ("x%d" % i))
+        self.assertIn("keeps filling its folder", self.sitting())
+        self.assertEqual(len(list(d.iterdir())), 150)                    # one look before, one after: 25 each
+        self.assertFalse((self.ctx.run / "enrol-window.json").exists())
+        for p in d.iterdir():
+            p.unlink()
+
+        def links():
+            for i in range(16):
+                os.symlink("/etc/passwd", d / ("y%d" % i))
+        lines = len(list(logs.iter_run_lines(self.ctx)))
+        self.assertIn("too many tries", self.sitting(links))
+        self.assertEqual(len(list(logs.iter_run_lines(self.ctx))), lines)           # and costs root no log line each
+        self.nothing_written()
+
+    def test_root_asks_tailscale_itself_who_it_is(self):
+        """The gate's word alone would bind the keys to a device of its choice."""
+        def lying(**seen):
+            def step():
+                self.submit()()
+                (path,) = (self.ctx.run / "enrol").iterdir()
+                rec = json.loads(path.read_bytes())
+                rec["seen"].update(seen)
+                path.write_text(json.dumps(rec))
+            return step
+        for seen in ({"node_id": "nATTACKER"}, {"login": "x@example.com"}, {"node": "other"}, {"ip": PC_IP}, {"ip": "--help"},
+                     {"ip": "192.0.2.99"}):
+            with self.subTest(seen=seen):
+                self.setUp()
+                self.assertIn("ten minutes", self.sitting(lying(**seen)))
+                self.assertIn("was refused", self.desk.text)
+                self.nothing_written()
+
+    def test_what_changed_while_the_owner_read(self):
+        """Both yeses are in, and root looks once more before it writes."""
+        self.sitting(self.submit(), wanted=["self-test"])
+        first = next(iter(config.load_keys(self.ctx)))
+
+        def at_the_last_question(change):
+            real = Desk.ask
+
+            def ask(desk, prompt):
+                if "exactly these words" in prompt:
+                    change()
+                return real(desk, prompt)
+            with mock.patch.object(Desk, "ask", ask):
+                return self.sitting(self.submit(), wanted=["self-test"])
+
+        def revoke():
+            known = config.load_keys(self.ctx)
+            known[first] = root_support.make_key(**dict(known[first].__dict__, revoked="2026-11-13T08:00:00+00:00"))
+            config.save_keys(self.ctx, known)
+        self.assertEqual(at_the_last_question(revoke), 0)
+        self.assertIsNotNone(config.load_keys(self.ctx)[first].revoked)              # not brought back
+        n = len(config.load_keys(self.ctx))
+        self.assertIn("settings changed", at_the_last_question(lambda: (install_config(
+            self.ctx, lambda d: d.update(games=["other"])), os.chmod(self.ctx.etc / "config.json", 0o644))))
+        self.assertIn("not an owner any more", at_the_last_question(lambda: config.save_owners(self.ctx, ["x@example.com"])))
+        self.assertEqual(len(config.load_keys(self.ctx)), n)
+
+    def test_a_second_sitting_leaves_the_owners_alone(self):
+        config.save_owners(self.ctx, ["a@example.com", "owner@example.com"])
+        self.assertEqual(self.sitting(self.submit()), 0)
+        self.assertEqual(config.load_owners(self.ctx), ["a@example.com", "owner@example.com"])
+
+    def test_a_full_disk_in_the_middle_of_writing(self):
+        with mock.patch.object(enroll.config, "save_labels", side_effect=OSError(28, "full")):
+            self.assertIn("the keys are registered, but not everything could be written", self.sitting(self.submit()))
+        self.assertEqual((len(config.load_keys(self.ctx)), config.load_owners(self.ctx)), (5, ["owner@example.com"]))
+
+    def test_a_closed_terminal_closes_the_window(self):
+        """SIGHUP and SIGTERM end the sitting the way Ctrl-C does."""
+        import signal
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            desk = Desk([""])
+            self.ctx.ask, self.ctx.tell = desk.ask, desk.say
+
+            def sleep(seconds):
+                self.assertTrue((self.ctx.run / "enrol-window.json").exists())
+                os.kill(os.getpid(), sig)
+            before = signal.getsignal(sig)
+            with mock.patch.object(enroll.time, "sleep", sleep), mock.patch.object(cli, "_say") as say:
+                self.assertEqual(cli.main(["enroll"], self.ctx), 1)
+            self.assertIn("stopped", say.call_args[0][0])
+            self.assertIs(signal.getsignal(sig), before)
+            self.nothing_written()
+
+    def test_a_key_on_the_phone_only(self):
+        self.assertEqual(self.sitting(self.submit(flags=FLAGS & ~0x18)), 0)
+        self.assertIn("on the phone only", self.desk.text)
+        self.assertEqual({(k.be, k.claim) for k in config.load_keys(self.ctx).values()}, {(False, "device")})
+
+    def test_one_key_is_one_key(self):
+        self.sitting(self.submit(), wanted=["self-test"])
+        self.assertIn("this 1 key?", self.desk.asked[1])
+
     def test_a_hostile_folder(self):
         """Links, pipes, garbage and what an earlier sitting left: nothing is followed, everything goes."""
         d = self.ctx.run / "enrol"
@@ -355,6 +461,32 @@ class RefusedTest(EnrollCase):
         self.assertIn("not in order", self.sitting())
 
 
+class TerminalTest(unittest.TestCase):
+    def test_answers_typed_before_the_question_do_not_count(self):
+        """On a real terminal: a pasted block is thrown away, and what is said and asked goes to the terminal, not stdout."""
+        need("linux")
+        import pty
+        import sys
+        import time
+        code = ("import sys, time; sys.path.insert(0, %r)\nfrom zeus_root.ctx import ask_terminal, tell_terminal\n"
+                "time.sleep(0.5)\ntell_terminal('SAID')\nprint('stdout', file=open(%r, 'w'))\n"
+                "open(%r, 'a').write(ask_terminal('ASKED '))\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = tmp + "/out"
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.execv(sys.executable, [sys.executable, "-I", "-c", code % (str(root_support.ROOT), out, out)])
+            os.write(fd, b"yes\nyes\n")                              # before anything was asked
+            screen, end = b"", time.monotonic() + 10
+            while b"ASKED" not in screen and time.monotonic() < end:
+                screen += os.read(fd, 1024)
+            os.write(fd, b"later\n")
+            os.waitpid(pid, 0)
+            os.close(fd)
+            self.assertIn(b"SAID", screen)
+            self.assertEqual(Path(out).read_text(), "stdout\nlater")
+
+
 class CoseTest(unittest.TestCase):
     def test_real_phones(self):
         """Both of Chromium's registrations (ES256 and RS256) pass whole; one changed byte in the key does not."""
@@ -379,8 +511,8 @@ class CoseTest(unittest.TestCase):
 
 
 class WordsTest(unittest.TestCase):
-    ROWS = [{"action": "b", "alg": -7, "credentialId": "AAAA", "publicKey": "BBBB", "clientDataJSON": "x"},
-            {"action": "a", "alg": -257, "credentialId": "CCCC", "publicKey": "DDDD"}]
+    ROWS = [{"action": "b", "alg": -7, "credentialId": "AAAA", "publicKey": "BBBB", "userId": "EEEE", "clientDataJSON": "x"},
+            {"action": "a", "alg": -257, "credentialId": "CCCC", "publicKey": "DDDD", "userId": "FFFF"}]
 
     def test_a_fixed_example(self):
         """The page computes the same words from the same input (tests/page checks it against this very example)."""
@@ -391,7 +523,8 @@ class WordsTest(unittest.TestCase):
         base = words.check_words("A" * 43, self.ROWS)
         self.assertEqual(len(base), 5)
         self.assertEqual(words.check_words("A" * 43, self.ROWS[::-1]), base)
-        for i, field, value in ((0, "action", "c"), (0, "alg", -257), (0, "credentialId", "AAAE"), (1, "publicKey", "DDDE")):
+        for i, field, value in ((0, "action", "c"), (0, "alg", -257), (0, "credentialId", "AAAE"), (1, "publicKey", "DDDE"),
+                                (1, "userId", "FFFE")):
             rows = [dict(r) for r in self.ROWS]
             rows[i][field] = value
             self.assertNotEqual(words.check_words("A" * 43, rows), base, field)

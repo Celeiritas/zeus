@@ -5,20 +5,22 @@
    "action": "restart-bluetooth",
    "alg": -7,
    "credentialId": "AQIDBA",
-   "publicKey": "BQYHCA"
+   "publicKey": "BQYHCA",
+   "userId": "ERITFA"
   },
   {
    "action": "close-media-lan",
    "alg": -257,
    "credentialId": "CQoLDA",
-   "publicKey": "DQ4PEA"
+   "publicKey": "DQ4PEA",
+   "userId": "FRYXGA"
   }
  ],
  "words": [
-  "rocket",
-  "boy",
-  "shoot",
-  "design",
-  "snow"
+  "month",
+  "scheme",
+  "trick",
+  "swallow",
+  "essay"
  ]
 }

@@ -12,6 +12,7 @@ from .ctx import iso
 from .enroll import NoSitting as Stop
 from .enroll import _yes, plain
 
+ACCEPTED = ("done", "stopped", "failed", "key-checked")
 SIGNED_REASONS = ("expired", "used-nonce", "older-than-last", "counter", "be-changed", "list-changed")
 
 
@@ -35,12 +36,17 @@ def _keys(ctx):
         raise Stop("keys.json does not read back: %s" % e) from None
 
 
-def _save(ctx, keys):
+def _save(ctx, keys, say):
+    """keys.json is what counts; labels.json only tells Elaia what to show."""
     config.save_keys(ctx, keys)
     try:
-        config.save_labels(ctx, keys, config.load_actions(ctx)[0])
+        actions = config.load_actions(ctx)[0]
     except (config.ListInvalid, OSError):
-        config.save_labels(ctx, keys, {})
+        actions = {}
+    try:
+        config.save_labels(ctx, keys, actions)
+    except OSError as e:
+        say("Elaia's list of keys could not be written (%s), so it still shows the old one." % type(e).__name__)
 
 
 def keys(ctx, args, say):
@@ -59,22 +65,37 @@ def _matching(known, word):
 
 
 def revoke(ctx, args, say):
-    """revoke <key or device>: marks keys revoked, never deletes them, so verify-log can still find them."""
-    titles, chosen = _titles(ctx), _matching(_keys(ctx), args[0])
+    """revoke <key or device>: marks keys revoked, never deletes them, so verify-log can still find them. A device named by
+    its name or id loses every key it has, also those registered under an older name; for one key by its ref the owner
+    is asked about the rest of its device."""
+    titles, known = _titles(ctx), _keys(ctx)
+    chosen = _matching(known, args[0])
     if not chosen:
         raise Stop("no working key has that ref or device; `zeus-root keys` lists them")
-    say("This ends %d keys for good:" % len(chosen))
+    devices = {k.node_id for k in chosen}
+    rest = [k for k in known.values() if k.revoked is None and k.node_id in devices and k not in chosen]
+    if rest and args[0] not in known:
+        chosen, rest = chosen + rest, []
+    say("This ends for good:")
     for k in chosen:
         say(_row(k, titles))
-    if not _yes(ctx, "End them?"):
+    if not _yes(ctx, "End %s?" % ("it" if len(chosen) == 1 else "these %d keys" % len(chosen))):
         raise Stop("you did not say yes, so nothing changed")
+    if rest:
+        say("The same device still has:")
+        for k in rest:
+            say(_row(k, titles))
+        if _yes(ctx, "End these too? (Say yes when the phone is lost.)"):
+            chosen, rest = chosen + rest, []
     with state.lock(ctx):
         known = _keys(ctx)                          # again: the owner took a moment to read
         for k in chosen:
             if k.ref in known and known[k.ref].revoked is None:
                 known[k.ref] = replace(known[k.ref], revoked=iso(ctx, ctx.now()))
-        _save(ctx, known)
-    say("Done. The passkeys on the phone do nothing any more; you can delete them there.")
+        _save(ctx, known, say)
+    say("Ended: %s. The passkeys on the phone for these do nothing any more." % ", ".join(k.ref for k in chosen))
+    if rest:
+        say("STILL WORKING on that device: %s." % ", ".join(k.ref for k in rest))
     return 0
 
 
@@ -111,7 +132,7 @@ def rebind(ctx, args, say):
         for k in chosen:
             if k.ref in known and known[k.ref].revoked is None:
                 known[k.ref] = replace(known[k.ref], node_id=new.node_id, node_name=new.name)
-        _save(ctx, known)
+        _save(ctx, known, say)
     say("Done. Run the Self-test's check of every key on the phone.")
     return 0
 
@@ -134,19 +155,35 @@ def resume(ctx, args, say):
     return 0
 
 
-def _signed(line):
+def _needs_signature(line):
     """Whether root said, by writing this line as it is, that the phone's signature checked out."""
-    if "of" in line or not isinstance(line.get("assertion"), dict):
-        return "of" not in line and line.get("outcome") in ("done", "stopped", "failed", "key-checked")
-    return line.get("outcome") != "refused" or "challenge" in line or line.get("signed") is True \
-        or line.get("reason") in SIGNED_REASONS
+    if line.get("outcome") == "refused":
+        return "challenge" in line or line.get("signed") is True or line.get("reason") in SIGNED_REASONS
+    return "of" not in line
+
+
+def _line_problem(line, known, runs):
+    """What is wrong with one line of the run log, by itself and against the lines before it (runs: a set this fills)."""
+    outcome, run = line.get("outcome"), line.get("run")
+    if outcome == "refused":
+        return _signature_problem(line, known) if _needs_signature(line) else None
+    if "of" in line:                                      # an undo's own line: the phone never signed it
+        good = outcome in ("undone", "failed") and isinstance(line["of"], str) and run == "u" + line["of"][1:]
+        return None if good and "assertion" not in line else "is not the line of an undo"
+    if outcome not in ACCEPTED:
+        return "has an outcome root never writes"
+    seen = (run, outcome, line.get("reach"))
+    if seen in runs:
+        return "says the same about the same run as an earlier line"
+    runs.add(seen)
+    return _signature_problem(line, known) or _action_problem(line)
 
 
 def _signature_problem(line, known):
     try:
         ref, a = line["key"]["ref"], line["assertion"]
         client, auth, sig = (canon.b64u_decode(a[f]) for f in ("clientDataJSON", "authenticatorData", "signature"))
-        challenge = canon.strict_loads(client)["challenge"]
+        challenge = canon.b64u_decode(canon.strict_loads(client)["challenge"]).hex()
         key = known.get(ref)
     except (KeyError, TypeError, canon.Malformed):
         return "has no whole signature"
@@ -156,23 +193,42 @@ def _signature_problem(line, known):
         return "does not carry a good signature of its key"
     if line.get("action") not in (key.action, canon.CHECK_KEY):
         return "names another action than its key is for"
-    if "challenge" in line and line["challenge"] != canon.b64u_decode(challenge).hex():
+    if line.get("challenge", challenge) != challenge:
         return "names another challenge than the phone signed"
     return None
 
 
+def _action_problem(line):
+    """An accepted line names what the challenge was made of: made again from it, it must be the one the phone signed. So a
+    check of a key cannot pass for a run, nor one run for another."""
+    try:
+        origin = canon.strict_loads(canon.b64u_decode(line["assertion"]["clientDataJSON"]))["origin"]
+        made = canon.challenge(line["action"], line["params"], line["list"], line["nonce"], line["exp"], origin).hex()
+        same = made == line["challenge"] and canon.run_id(line["nonce"]) == line["run"]
+    except (KeyError, TypeError, canon.Malformed):
+        return "does not name all that the phone signed"
+    if (line["outcome"] == "key-checked") != (line["action"] == canon.CHECK_KEY):
+        same = False
+    return None if same else "is not what the phone signed"
+
+
 def verify_log(ctx, args, say):
     """verify-log: the chain of the run log, and every signature in it again, against the registered keys (a revoked key
-    still counts). 1 when something is wrong. The last lines of the log could be cut off without a trace."""
-    known, problems, lines, signed = _keys(ctx), list(logs.chain_problems(ctx)), 0, 0
+    still counts). 1 when something is wrong. What it cannot see, it says: lines cut off at the end, and what only root
+    wrote (how a run ended, times, the lines of undos)."""
+    known, problems, lines, signed, runs, last = _keys(ctx), list(logs.chain_problems(ctx)), 0, 0, set(), None
     for path, n, line, _ in logs.iter_run_lines(ctx):
         lines += 1
-        if line is not None and _signed(line):
-            signed += 1
-            why = _signature_problem(line, known)
-            if why:
-                problems.append("%s:%d: %s" % (path.name, n, why))
+        if line is None:
+            continue                                      # chain_problems names it
+        last = line.get("t")
+        why = _line_problem(line, known, runs)
+        signed += why is None and _needs_signature(line)
+        if why:
+            problems.append("%s:%d: %s" % (path.name, n, why))
     for p in problems:
         say(p)
-    say("%d lines, %d signatures checked, %s" % (lines, signed, "%d problems" % len(problems) if problems else "all good"))
+    say("%d lines, %d good signatures, %s." % (lines, signed, "%d problems" % len(problems) if problems else "no problem found"))
+    say("The last line is from %s. Lines cut off after it would not show." % plain(last) if lines else "The log is empty. "
+        "A log that was deleted looks the same.")
     return 1 if problems else 0

@@ -401,13 +401,15 @@ def terminal(answers, *argv):
     import pty
     pid, fd = pty.fork()
     if pid == 0:
-        os.execv("/usr/bin/python3", ["python3", "-I", LIBEXEC + "/zeus-root", *argv])
+        os.execv(LIBEXEC + "/zeus-root", [LIBEXEC + "/zeus-root", *argv])      # as sudo starts it
     screen = b""
     try:
         for wait_for, say in answers:
             while wait_for.encode() not in screen:
                 screen += os.read(fd, 4096)
-            os.write(fd, say() if callable(say) else say)
+            answer = say() if callable(say) else say
+            time.sleep(0.2)            # after the question: what comes before it is thrown away
+            os.write(fd, answer)
         while True:
             screen += os.read(fd, 4096)
     except OSError:                    # the terminal closes with the program
@@ -420,7 +422,7 @@ def commands(c, phones):
     code, text = terminal([], "keys")
     c.that("keys lists them", code == 0 and phones["close-media-lan"].key.ref in text, text)
     code, text = terminal([], "verify-log")
-    c.that("verify-log finds every signature good", code == 0 and "all good" in text, text)
+    c.that("verify-log finds every signature good", code == 0 and "no problem found" in text, text)
     c.that("pause", terminal([], "pause")[0] == 0 and Path("/var/lib/zeus-root/pause.json").exists())
     c.that("resume", terminal([], "resume")[0] == 0 and not Path("/var/lib/zeus-root/pause.json").exists())
     window, seen = Path("/run/zeus-root/enrol-window.json"), {}
@@ -434,7 +436,7 @@ def commands(c, phones):
         seen["user"] = as_user("cat", str(window)).returncode
         return b"\x03"                 # Ctrl-C: the owner changed their mind
     code, text = terminal([("press Enter", b"\n"), ("pairing code is", while_open)], "enroll")
-    c.that("enroll opens a window only the gate can read", seen.get("file") == (0, "zeus-root-gate", 0o640) and seen["user"], seen)
+    c.that("enroll opens a window only the gate can read", seen.get("file") == (0, "zeus-root-gate", 0o640) and seen["user"], (seen, text))
     c.that("the gate passes it to the phone", seen.get("gate", [0])[0] == 200 and len(seen["gate"][1]["actions"]) == 5, seen)
     c.that("Ctrl-C closes it", code == 1 and not window.exists(), (code, text))
     r = sh("python3", "-I", LIBEXEC + "/zeus-root", "enroll", input="\nyes\nyes\n", start_new_session=True)

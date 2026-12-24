@@ -11,6 +11,8 @@ owner: a put-back that comes due meanwhile runs on time. lib/enroll-lock keeps t
 import contextlib
 import hashlib
 import hmac
+import ipaddress
+import itertools
 import os
 import secrets
 import time
@@ -23,6 +25,7 @@ from .webauthn import Refusal
 
 WINDOW_S = 600
 POLL_S = 1
+SOME = 25                                     # entries of enrol/ looked at in one go (the gate stops at 20)
 PER_DEVICE, IN_ALL = 5, 15                    # the gate counts too, but root does not take its word
 WINDOW_FILE = "enrol-window.json"
 ENROLL_LOCK = "enroll-lock"
@@ -45,7 +48,7 @@ class Submission(NamedTuple):
     node_id: str
     label: str
     keys: list          # config.Key, without check words and date
-    rows: list          # the same keys as the page sent them, for the words
+    rows: list          # the same keys as the page sent them, with root's user handles, for the words
 
 
 def plain(text, limit=64):
@@ -104,7 +107,7 @@ def check_key(row, sitting, cfg, user):
                       revoked=None)
 
 
-def check_submission(sub, sitting, code, users, cfg, known):
+def check_submission(ctx, sub, sitting, code, users, cfg, known):
     """A parsed submission as a Submission, or Bad. users: action -> user handle; known: the refs already registered."""
     seen = sub["seen"]
     if sub["sitting"] != sitting:
@@ -113,6 +116,13 @@ def check_submission(sub, sitting, code, users, cfg, known):
         raise Bad("the pairing code is wrong")
     if not config.LOGIN_RE.fullmatch(seen["login"]) or not config.NODE_ID_RE.fullmatch(seen["node_id"]):
         raise Bad("the login or the device is not readable")
+    try:                       # who that is, root asks Tailscale itself: the gate's word would bind the keys to any device
+        address = str(ipaddress.ip_address(seen["ip"]))
+    except ValueError:
+        raise Bad("its address is not readable") from None
+    res = ctx.cmd([serve.TAILSCALE, "whois", "--json", address], serve.TIMEOUT_S)
+    if (serve.device(res.out) if res.code == 0 else None) != serve.Device(seen["node"], seen["node_id"], seen["login"]):
+        raise Bad("Tailscale does not know that device and login at its address")
     label = sub["label"].strip()
     if not 1 <= len(label) <= 40 or not label.isprintable():
         raise Bad("the label is empty, too long or not readable")
@@ -123,30 +133,47 @@ def check_submission(sub, sitting, code, users, cfg, known):
     refs = [k.ref for k in keys]
     if len(set(refs)) != len(refs) or set(refs) & set(known):
         raise Bad("a key is there twice or is registered already")
-    return Submission(seen["login"], plain(seen["node"]), seen["node_id"], label, keys, sub["keys"])
+    return Submission(seen["login"], plain(seen["node"]), seen["node_id"], label, keys,
+                      [dict(k, userId=canon.b64u_encode(users[k["action"]])) for k in sub["keys"]])
 
 
 # --- the folder ----------------------------------------------------------------------------------------------------
 
-def empty(ctx):
-    """Set every entry of enrol/ aside unopened. The caller holds lib/lock."""
-    while True:
-        taken = take.take(ctx, ctx.run / "enrol", "enrol")
-        for path in taken.paths:
+def _some(ctx):
+    """Up to SOME entries of enrol/, moved into work/; the caller holds lib/lock. Never the whole folder: a gate that was
+    taken over could fill it faster than root empties it, and root's lock would never be free for a put-back."""
+    out = []
+    with os.scandir(ctx.run / "enrol") as it:
+        names = [e.name for e in itertools.islice(it, SOME)]
+    for i, name in enumerate(names):
+        dest = ctx.run / "work" / ("enrol-%03d-%s" % (i, os.urandom(8).hex()))
+        try:
+            os.rename(ctx.run / "enrol" / name, dest)
+        except FileNotFoundError:
+            continue
+        out.append(dest)
+    return out
+
+
+def clear(ctx):
+    """One pass that sets what lies in enrol/ aside unopened. False when there is more than one pass can take."""
+    with state.lock(ctx):
+        for path in _some(ctx):
             take.quarantine_unopened(ctx, path)
-        if not taken.left:
-            return
+        with os.scandir(ctx.run / "enrol") as it:
+            return next(it, None) is None
 
 
 def read(ctx):
-    """Everything in enrol/, each as its strict object, or None for an entry that is none. Taken out and read under
-    lib/lock, so a runner that starts meanwhile never finds one in work/."""
+    """What lies in enrol/ (at most SOME entries), each as its strict object, or None for an entry that is none: a link, a
+    pipe, garbage. Taken out and read under lib/lock, so a runner that starts meanwhile never finds one in work/."""
     out = []
     with state.lock(ctx):
-        for path in take.take(ctx, ctx.run / "enrol", "enrol").paths:
+        for path in _some(ctx):
             data = take.open_entry(ctx, path)
             if isinstance(data, take.Bad):
-                take.quarantine(ctx, path, data)
+                take.quarantine_unopened(ctx, path)
+                out.append(None)
                 continue
             try:
                 obj = canon.require(canon.strict_loads(data), SUBMISSION)
@@ -186,7 +213,7 @@ def _wait(ctx, say, sitting, code, users, loaded, owners):
             try:
                 if sub is None:
                     raise Bad("it does not have the expected shape")
-                got = check_submission(sub, sitting, code, users, loaded.cfg, loaded.keys)
+                got = check_submission(ctx, sub, sitting, code, users, loaded.cfg, loaded.keys)
                 if owners and got.login not in owners:
                     raise Bad("its login is not an owner")
                 return got
@@ -223,8 +250,10 @@ def _sitting(ctx, wanted, say):
     owners = config.load_owners(ctx)
     path = ctx.run / WINDOW_FILE
     try:
+        if not clear(ctx):
+            raise NoSitting("the gate keeps filling its folder, so something is wrong with it. Do not register now; look at "
+                            "`systemctl status zeus-root-gate`")
         with state.lock(ctx):
-            empty(ctx)
             state.write_file(path, canon.canonical({
                 "sitting": sitting, "until": int(ctx.now()) + WINDOW_S,
                 "actions": [{"action": a, "userId": canon.b64u_encode(users[a])} for a in actions]}) + b"\n", 0o640,
@@ -237,20 +266,21 @@ def _sitting(ctx, wanted, say):
             os.unlink(path)
         except FileNotFoundError:
             pass
-        with contextlib.suppress(state.Busy), state.lock(ctx):      # the next sitting empties it too
-            empty(ctx)
+        with contextlib.suppress(state.Busy):                       # the next sitting clears it too
+            clear(ctx)
     return _confirm(ctx, got, sitting, loaded, say)
 
 
 def _confirm(ctx, got, sitting, loaded, say):
     where = {k.claim for k in got.keys}
-    say("\nThe phone sent %d keys:\n  device   %s\n  login    %s\n  name     %s\n  keys for %s\n  saved    %s (the phone "
+    many = "%d key%s" % (len(got.keys), "" if len(got.keys) == 1 else "s")
+    say("\nThe phone sent %s:\n  device   %s (%s)\n  login    %s\n  name     %s\n  keys for %s\n  saved    %s (the phone "
         "says so; the server cannot check it)\n" % (
-            len(got.keys), got.node, got.login, plain(got.label, 40),
+            many, got.node, plain(got.node_id), got.login, plain(got.label, 40),
             ", ".join(loaded.actions[k.action].title for k in got.keys),
             "in the phone's password manager" if where == {"synced"} else "on the phone only" if where == {"device"}
             else "some in the password manager, some on the phone only"))
-    if not _yes(ctx, "Is this your phone, your login and these %d keys?" % len(got.keys)):
+    if not _yes(ctx, "Is this your phone, your login and %s %s?" % ("this" if len(got.keys) == 1 else "these", many)):
         raise NoSitting("you did not say yes")
     check = words.check_words(sitting, got.rows)
     say("\n    %s\n" % "  ".join(check))
@@ -278,6 +308,10 @@ def _write(ctx, got, check, before):
         for k in got.keys:
             keys[k.ref] = replace(k, words=check, made=made)
         config.save_keys(ctx, keys)
-        config.save_labels(ctx, keys, now.actions)
-        if not owners:
-            config.save_owners(ctx, [got.login])      # last: until now the gate answers nobody
+        try:
+            if not owners:
+                config.save_owners(ctx, [got.login])
+            config.save_labels(ctx, keys, now.actions)
+        except OSError as e:
+            raise NoSitting("the keys are registered, but not everything could be written (%s). Make room, then run "
+                            "`zeus-root enroll` again; `zeus-root keys` lists what is there" % type(e).__name__) from None
