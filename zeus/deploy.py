@@ -240,11 +240,11 @@ def http_answer(url):
 
 def installed(store, repo, sha):
     """Is this the commit Zeus deployed last, and does the program say it runs that version? Only a clear yes counts:
-    no health.http address, no answer or another version (installed by hand) is a no, so Zeus asks."""
-    live = read_state(store, repo.key).get("deployed") or {}
-    if live.get("sha") != sha or not live.get("version"):
-        return False
+    no health.http address, no answer, another version (installed by hand) or a broken state file is a no, so Zeus asks."""
     try:
+        live = read_state(store, repo.key).get("deployed") or {}
+        if live.get("sha") != sha or not live.get("version"):
+            return False
         shape, value = check_health_config(repo)
         status, doc = http_answer(value) if shape == "http" else (None, None)
     except Exception:                                           # as in health_once: whatever it is, it is not a yes

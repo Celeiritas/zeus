@@ -265,6 +265,10 @@ class QueueTest(unittest.TestCase):
                                 ("4.9.0", {"ok": True}), ("4.9.0", ["4.9.0"]), ("4.9.0", None), ("", {"version": ""})):
             self.live(sha, version, answer)
             self.assertFalse(deploy.installed(self.store, self.cfg.repos["you/app"], sha), (version, answer))
+        for broken in ({"deployed": "x"}, {"deployed": [1]}, [1], "x"):              # not a state file Zeus wrote
+            self.live(sha, "4.9.0", {"version": "4.9.0"})
+            (self.data / "state" / "you--app.json").write_text(json.dumps(broken))
+            self.assertFalse(deploy.installed(self.store, self.cfg.repos["you/app"], sha), broken)
         self.cfg.repos["you/app"].health = {"exec": "zeus check-config"}             # says nothing about a version
         self.assertFalse(deploy.installed(self.store, self.cfg.repos["you/app"], sha))
         self.assertEqual(self.run_queue()[0][0]["state"], "pending")
