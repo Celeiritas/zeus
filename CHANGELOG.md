@@ -27,6 +27,13 @@ Zeus asks only for real decisions. The hold, "one yes for one exact commit" and 
   - **A deploy that was cut off** is closed by the next deploy of any repository, and a clock that was set back does not make it look alive.
   - **The Throne offers no Roll back** to an entry of the state file that Zeus would not use.
   - **One message that no record can hold** is refused and no longer blocks the ones behind it.
+- **Fixes from the third outside review** (same version, before merge). What can wait is in `docs/open-points.md`.
+  - **A no wins until the deploy begins.** An approved request that still waits for another deploy can be declined; it then ends quietly.
+  - **Each deploy has a sign of life of its own** (`runs/<id>.lock`). A yes whose deploy never began no longer looks alive because another repository deploys, so it never hides a new request.
+  - **No message can stop the queue,** whatever is in it, and no refused record can stop `zeus status`.
+  - **A kill between two writes changes no answer:** a request that ended stays ended, and a finished deploy is not called cut off.
+  - **A yes is in the record before it is in the signed log,** so a kill in between shows as a failed request instead of a signed yes nobody sees.
+  - **A rollback takes its id, its record and its signed line in one step,** so two in one second are two records.
 
 ## 0.8.2 – 2026-11-12
 zeus-root's runner and reach check (Z2b, zeus-root 0.1.2). Still nothing is installed and nothing runs on a server; Zeus itself is unchanged.
