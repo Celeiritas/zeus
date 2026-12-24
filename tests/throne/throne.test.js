@@ -31,6 +31,16 @@ function askRec(id, extra = {}) {
   fs.writeFileSync(path.join(D, 'queue', id + '.json'), JSON.stringify(r));
 }
 const calls = () => { try { return fs.readFileSync(path.join(D, 'calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch (e) { return []; } };
+// until the fake zeus has been called with that command (starting it takes longer on a busy machine than any fixed pause)
+const called = async cmd => { for (const end = Date.now() + 10000; Date.now() < end && !calls().some(c => c[0] === cmd);) await new Promise(r => setTimeout(r, 50)); };
+// a sentence that has to appear: true as soon as it does
+const says = (l, re) => l.filter({hasText: re}).first().waitFor({timeout: 10000}).then(() => true, () => false);
+// do something that makes the page read Zeus again, and go on once it has read him and had its turn to draw
+async function reread(q, act) {
+  const got = q.waitForResponse(r => r.request().method() === 'GET' && /\/api\/throne\/?$/.test(r.url()));
+  await act(); await (await got).finished();
+  await q.evaluate(() => new Promise(r => setTimeout(() => requestAnimationFrame(() => r()), 50)));
+}
 // While a card moves into place the browser reports 43.999996 for a 44 px button, so heights are rounded to a hundredth.
 const tall = async l => Math.round((await l.boundingBox()).height * 100) / 100;
 run(async b => {
@@ -44,8 +54,8 @@ run(async b => {
   fs.writeFileSync(process.env.ZEUS_ALERT, JSON.stringify({job: 'zeus-deploy', level: 'warn', message: 'argus-ui 4.8.1 failed before the install; nothing was changed'}));
 
   const p = await page(b); await p.setExtraHTTPHeaders(WHO);
-  await p.goto(BASE + 'home'); await p.waitForTimeout(800);
-  check(/Review 2 deploys/.test(await p.locator('.home').textContent()), 'Home: Needs you says the Throne has deploys to review');
+  await p.goto(BASE + 'home'); 
+  check(await says(p.locator('.home'), /Review 2 deploys/), 'Home: Needs you says the Throne has deploys to review');
   await p.goto(BASE + 'throne'); await p.locator('.throne').waitFor();
   // Elaia names the page (Throne before her 4.34 shell, Approvals since, Zeus since argus-ui 4.45.0); nothing answers argus-ui's health here, so the line
   // says Zeus's own last deploy, "deployed", never "live" (0.7.0)
@@ -107,7 +117,7 @@ run(async b => {
   check(/4\.8\.0/.test(await live.textContent()) && /by owner@example\.com · phone \(elaia\)/.test(await live.textContent()), 'Deployed now: version, when, who and from where');
   const back = live.locator('button.back');
   check(await back.locator('.hold-label').textContent() === 'Roll back to 4.7.0', 'Roll back names its target');
-  await back.focus(); await p.keyboard.down(' '); await p.waitForTimeout(3300); await p.keyboard.up(' '); await p.waitForTimeout(600);
+  await back.focus(); await p.keyboard.down(' '); await p.waitForTimeout(3300); await p.keyboard.up(' '); await called('rollback');
   check(JSON.stringify(calls().find(c => c[0] === 'rollback')) === JSON.stringify(['rollback', 'you/argus-ui', '--sha', PREV, '--user', 'owner@example.com', '--ip', '203.0.113.7']), 'holding Space for 3 s rolls back to the target the page showed');
 
   // history: filters, states as icon + word, expired rows can ask again, logs open
@@ -121,7 +131,7 @@ run(async b => {
   await hist.locator('button.log').click();
   await hist.locator('.tail', {hasText: 'build: error'}).waitFor({timeout: 3000});
   check(await hist.locator('button.log').getAttribute('aria-expanded') === 'true', "Show the log opens that deploy's log");
-  await p.locator('.talert .seen').click(); await p.waitForTimeout(800);
+  await p.locator('.talert .seen').click(); await p.locator('.talert').waitFor({state: 'detached', timeout: 10000}).catch(() => {});
   check(calls().some(c => c[0] === 'seen') && await p.locator('.talert').count() === 0, 'Mark as read clears the alert');
   check(p.errors.length === 0, 'no page errors ' + p.errors.join(' | '));
 
@@ -150,8 +160,8 @@ run(async b => {
   askRec('ask-20261108-070000-mnemosyne', {project: 'mnemosyne', title: 'Back up the drives nightly?', state: 'answered', options: ['Nightly', 'Weekly'],
     answer: {option: 'Weekly', index: 2, at: iso(-3), by: {user: 'owner@example.com', via: 'elaia'}}});
   const k = await page(b); await k.setExtraHTTPHeaders(WHO);
-  await k.goto(BASE + 'home'); await k.waitForTimeout(800);
-  check(/Answer 2, review 1/.test(await k.locator('.home').textContent()), "Home's Needs you counts open asks next to deploys");
+  await k.goto(BASE + 'home'); 
+  check(await says(k.locator('.home'), /Answer 2, review 1/), "Home's Needs you counts open asks next to deploys");
   const sum = await k.evaluate(async u => (await fetch(u)).json(), BASE + 'api/throne/summary');
   check(sum.asks === 2 && sum.deploys === 1 && sum.needs_you === 3 && /2 questions for you/.test(sum.line), 'api/throne/summary counts asks and deploys ' + JSON.stringify(sum));
   await k.goto(BASE + 'throne'); await k.locator('.ask').first().waitFor();
@@ -301,7 +311,15 @@ run(async b => {
   check(await again.textContent() === 'Install 0.9.0 again' && await again.evaluate(b => !b.classList.contains('hold')) && await lv.locator('button.again').count() === 0,
     'what runs is what Zeus deployed: Install 0.9.0 again; not where the two differ');
   check(/Asks for your yes first\./.test(await hv.textContent()), 'Install again says that it asks first');
-  await again.click(); await m.locator('#tstatus', {hasText: 'hermes 0.9.0 now needs your yes.'}).waitFor({timeout: 5000});
+  // the fake zeus makes no card, so nothing he says is new: the page must stay as it is, not be built again under the reader
+  const mark = q => q.evaluate(() => { document.querySelector('.throne').dataset.mark = 'same'; });
+  const unmoved = q => q.evaluate(() => document.querySelector('.throne').dataset.mark === 'same');
+  await mark(m); await again.focus();
+  await reread(m, async () => { await m.keyboard.press('Enter'); await m.locator('#tstatus', {hasText: 'hermes 0.9.0 now needs your yes.'}).waitFor({timeout: 5000}); });
+  check(await unmoved(m), 'Zeus answered and nothing changed: the page is not built again');
+  check(await again.isEnabled() && await again.evaluate(b => b === document.activeElement), 'the button he pressed works again and keeps the keyboard focus');
+  await m.locator('#t-repeats').focus(); await reread(m, () => m.evaluate(() => refresh()));
+  check(await unmoved(m) && await m.evaluate(() => document.activeElement.id === 't-repeats'), "Elaia's 15 s refresh with nothing new: the same page, the focus where it was");
   check(JSON.stringify(calls().slice(before)) === JSON.stringify([['request', 'you/hermes', '--again']]), 'Install again asks Zeus for a request, and nothing else');
 
   const hrows = m.locator('section[aria-labelledby="t-hist"] > .hist .hrow'), older = m.locator('#t-older');
@@ -417,5 +435,22 @@ run(async b => {
   await rc.goto(BASE + 'throne'); await rc.locator('.tablet[data-id="20261111-090000-hermes-eeeeeee"].old').waitFor();
   check(await rcAgain.count() === 0, 'an old request waits: no Install again until it is gone, as Zeus would refuse');
   await rc.close();
+  // a card is never replaced under a finger, or while a click (a screen reader's, a switch's) has armed its Deploy
+  const u = await page(b, 412, 915); await u.setExtraHTTPHeaders(WHO);
+  await u.goto(BASE + 'throne'); const uc = u.locator(`.tablet[data-id="${FRESH}"]`); await uc.waitFor(); await mark(u);
+  const recheck = () => u.locator('.live[data-repo="you/argus-ui"] button.re').evaluate(x => x.click());   // reads Zeus again, without the pointer
+  const files = n => { const f = path.join(D, 'queue', FRESH + '.json'); fs.writeFileSync(f, JSON.stringify({...JSON.parse(fs.readFileSync(f, 'utf8')), files: n})); };
+  await u.evaluate(() => { const n = Date.now; Date.now = () => n() + 3 * 3600e3; }); await reread(u, recheck);
+  check(await unmoved(u) && /expires in 45 h/.test(await uc.textContent()), 'three hours later: the times on the page moved on, and the page was not built again');
+  await uc.locator('button.go').evaluate(x => x.click()); files(13); await reread(u, recheck);
+  check(await unmoved(u) && await uc.locator('button.go').evaluate(x => x.classList.contains('hold-armed')), 'an armed Deploy is not replaced by news: the second click still counts');
+  await uc.locator('button.go:not(.hold-armed)').waitFor({timeout: 8000});
+  await uc.locator('button.more').scrollIntoViewIfNeeded(); await u.mouse.move(...await center(uc.locator('button.more'))); await u.mouse.down(); await reread(u, recheck);
+  check(await unmoved(u), 'nor is a button under a finger'); await u.mouse.up();
+  check(await uc.locator('button.more').getAttribute('aria-expanded') === 'true', 'the press still opens the notes');
+  await reread(u, recheck);
+  check(await says(uc, /13 files changed/) && await uc.locator('.notes').isVisible(), 'let go: the next look shows the news, with the notes still open');
+  check(u.errors.length === 0, 'no page errors (redraws) ' + u.errors.join(' | '));
+  await u.close();
   srv.close();
 });

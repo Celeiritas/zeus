@@ -18,7 +18,7 @@ leafy.register('throne', (() => {
   const FAILED = ['failed', 'rolled-back', 'refused'];
   const NEWEST = 5;   // History shows the newest five rows; one control shows the rest
   const LONG = 20;    // notes longer than this get a second Hide the notes at their end
-  let A = null, ROOT = null, S = null, filter = 'all', timer = 0, said = '', heard = '', stale = false, askedOpen = false, olderOpen = false, repeatsOpen = false;
+  let A = null, ROOT = null, S = null, filter = 'all', timer = 0, said = '', heard = '', drawn = '', askedOpen = false, olderOpen = false, repeatsOpen = false;
   const openLogs = new Set(), openNotes = new Set(), openOther = new Set();   // what the reader unfolded stays unfolded across redraws
   const $ = (s, el = ROOT) => el.querySelector(s), $$ = (s, el = ROOT) => [...el.querySelectorAll(s)];
   const e = s => A.esc(String(s ?? ''));
@@ -70,6 +70,10 @@ leafy.register('throne', (() => {
     const m = Math.round((Date.parse(iso) - Date.now()) / 60000); if (!(m > 0)) return 'expires now';
     return `expires in ${m < 60 ? `${m} min` : m < 48 * 60 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} d`}`;
   }
+  // times are written so that load() can move them on in place ("3 h ago"): the clock alone never builds the page again
+  const TIMES = {ago, until, alone: iso => until(iso).replace(/^expires/, 'expires by itself')};
+  const time = (how, iso) => `<time data-how="${how}" data-iso="${e(iso)}">${e(TIMES[how](iso))}</time>`;
+  const tick = () => $$('time[data-how]').forEach(x => { const w = TIMES[x.dataset.how](x.dataset.iso); if (x.textContent !== w) x.textContent = w; });
   const staged = r => r && r.kind === 'staged-pack';   // docs/design.md §15: a pack built on the PC, no "check main again"
   const mb = n => Number.isFinite(n) ? `${(n / 1e6).toFixed(1)} MB` : '? MB';
   const by = a => a && a.user ? ` by ${e(a.user)}${a.node ? ` · ${e(a.node)}` : ''}${a.via ? ` (${e(a.via)})` : ''}` : '';
@@ -81,7 +85,7 @@ leafy.register('throne', (() => {
   function askCard(r) {
     return `<li class="ask" data-id="${e(r.id)}">
       <div class="thead"><h4>${e(r.title)}</h4>${chip('open', STATE)}</div>
-      <p class="meta facts"><span>Asked by <b>${e(r.project)}</b></span><span>${e(ago(r.asked))}</span><span>${e(until(r.expires))}</span></p>
+      <p class="meta facts"><span>Asked by <b>${e(r.project)}</b></span><span>${time('ago', r.asked)}</span><span>${time('until', r.expires)}</span></p>
       ${r.context ? `<p class="ctx">${e(r.context)}</p>` : ''}
       <div class="acts opts" role="group" aria-label="Answer: ${e(r.title)}">${(r.options || []).map((o, i) =>
         `<button type="button" class="opt${i + 1} opt" data-i="${i + 1}">${e(o)}</button>`).join('')}</div>
@@ -91,7 +95,7 @@ leafy.register('throne', (() => {
   function askedRow(r) {
     const a = r.answer, who = a && a.by && a.by.user ? ` by ${e(a.by.user)}${a.by.via ? ` (${e(a.by.via)})` : ''}` : '';
     return `<li class="hrow asked-row" data-id="${e(r.id)}">
-      <div class="thead"><span>${chip(r.state, STATE)} <b>${e(r.title)}</b></span><span class="meta">${e(ago((a && a.at) || r.expires))}</span></div>
+      <div class="thead"><span>${chip(r.state, STATE)} <b>${e(r.title)}</b></span><span class="meta">${time('ago', (a && a.at) || r.expires)}</span></div>
       <p class="meta">${a ? `Answer: <b>${e(a.option)}</b>${who}` : 'Nobody answered before it expired.'} · asked by ${e(r.project)}</p>
     </li>`;
   }
@@ -111,8 +115,8 @@ leafy.register('throne', (() => {
     return `<li class="tablet${r.stale ? ' old' : ''}" data-id="${id}">
       ${r.stale ? `<p class="olds"><span aria-hidden="true">↓</span> Older than what runs now (${e(runs(liveOf(r)))})</p>` : ''}
       <div class="thead">${r.stale ? `<h5>${e(name(r))} <b>${e(ver(r))}</b></h5>` : `<h4>${e(name(r))} <b>${e(ver(r))}</b></h4>${chip(r.state, STATE)}`}</div>
-      ${r.stale ? `<p class="meta">It needs nothing from you and ${e(until(r.expires).replace(/^expires/, 'expires by itself'))}.</p>`
-        : `<p class="meta facts">${staged(r) ? '' : chip(r.checks || 'none', CHECKS)}<span>${e(files)}</span><span>${e(until(r.expires))}</span></p>`}
+      ${r.stale ? `<p class="meta">It needs nothing from you and ${time('alone', r.expires)}.</p>`
+        : `<p class="meta facts">${staged(r) ? '' : chip(r.checks || 'none', CHECKS)}<span>${e(files)}</span><span>${time('until', r.expires)}</span></p>`}
       ${sameNumber(r) ? '<p class="meta same">Same version number as what runs, a newer commit on main.</p>' : ''}
       ${(r.rules_changed || []).length ? `<p class="rules"><span aria-hidden="true">⚑</span> <b>Changes the realm's own rules:</b> ${r.rules_changed.map(f => `<code>${e(f)}</code>`).join(', ')}. Read those files before you hold.</p>` : ''}
       ${r.state === 'held' && !r.stale ? '<p class="note">Janus could not answer last time, so Zeus held it. Hold Deploy again once Janus is back.</p>' : ''}
@@ -163,7 +167,7 @@ leafy.register('throne', (() => {
       <h4>${k}</h4>
       ${run ? `<p class="now">Runs now: <b>${e(run)}</b></p>` : l ? `<p class="now">Last deployed by Zeus: <b>${e(ver(l))}</b></p>` : ''}
       ${busy ? `<p class="meta">${busy.action === 'rollback' ? 'Zeus is rolling it back now.' : l && l.sha === busy.sha ? 'Zeus is installing it again now.' : 'Zeus is deploying a new version now.'}</p>` : odd ? `<p class="meta">${e(DRIFT[d.drift](l ? ver(l) : ''))}</p>`
-        : l ? `<p class="meta">Zeus deployed it ${e(ago(l.at))}${who}.</p>` : run ? '' : '<p class="meta">Nothing deployed by Zeus yet.</p>'}
+        : l ? `<p class="meta">Zeus deployed it ${time('ago', l.at)}${who}.</p>` : run ? '' : '<p class="meta">Nothing deployed by Zeus yet.</p>'}
       ${staged(d) ? '<p class="meta">A new version comes from a pack staged by its session.</p>'
         : `<div class="act"><button type="button" class="re" data-repo="${e(d.repo)}" aria-describedby="re-${id}">Check main again</button>
         <p class="meta" id="re-${id}">Looks for a newer version. Installs nothing.</p></div>`}
@@ -177,7 +181,7 @@ leafy.register('throne', (() => {
   function row(r) {
     // one control per row (its log); "Check main again" lives once per program under Deployed now
     return `<li class="hrow" data-id="${e(r.id)}">
-      <div class="thead"><span>${chip(r.stale ? 'old' : r.state, STATE)} <b>${e(name(r))} ${e(ver(r))}</b>${r.action === 'rollback' ? ' <span class="meta">(roll back)</span>' : ''}</span><span class="meta">${e(ago(when(r)))}</span></div>
+      <div class="thead"><span>${chip(r.stale ? 'old' : r.state, STATE)} <b>${e(name(r))} ${e(ver(r))}</b>${r.action === 'rollback' ? ' <span class="meta">(roll back)</span>' : ''}</span><span class="meta">${time('ago', when(r))}</span></div>
       ${r.reason ? `<p class="meta">${e(r.reason)}</p>` : ''}
       ${r.has_log ? '<div class="acts"><button type="button" class="log" aria-expanded="false">Show the log</button></div>' : ''}
       <pre class="tail" tabindex="0" aria-label="Deploy log" hidden></pre>
@@ -188,7 +192,9 @@ leafy.register('throne', (() => {
     return filter === 'waiting' ? w : filter === 'expired' ? h.filter(r => r.state === 'expired') : filter === 'failed' ? h.filter(r => FAILED.includes(r.state)) : h;   // All = what happened; waiting requests have their own section
   };
 
+  const facts = s => JSON.stringify({...s, at: 0});   // all but the moment Zeus was read, which is new every time
   function draw() {
+    drawn = facts(S);
     const focus = document.activeElement && ROOT.contains(document.activeElement) ? key(document.activeElement) : null;
     const hist = shown(), repeats = S.repeats, fresh = S.waiting.filter(r => !r.stale), olds = S.waiting.filter(r => r.stale);
     ROOT.innerHTML = `<div class="throne">
@@ -201,7 +207,7 @@ leafy.register('throne', (() => {
         ${fresh.length ? `<ul class="tablets">${fresh.map(tablet).join('')}</ul>` : ''}
         ${S.asks.length || fresh.length ? '' : '<p class="empty">Nothing needs your yes.</p>'}
         ${olds.length ? `<h4 class="oldh" id="t-old">Old requests</h4><ul class="tablets" aria-labelledby="t-old">${olds.map(tablet).join('')}</ul>` : ''}
-        ${S.asked.length ? `<details class="asked"${askedOpen ? ' open' : ''}><summary>Answered and expired (${S.asked.length})</summary><ul class="hist">${S.asked.map(askedRow).join('')}</ul></details>` : ''}</section>
+        ${S.asked.length ? `<details class="asked"${askedOpen ? ' open' : ''}><summary id="t-asked">Answered and expired (${S.asked.length})</summary><ul class="hist">${S.asked.map(askedRow).join('')}</ul></details>` : ''}</section>
       ${S.deploying.length ? `<section aria-labelledby="t-run"><h3 id="t-run">Deploying</h3><ul class="runs">${S.deploying.map(running).join('')}</ul></section>` : ''}
       </div><div class="tcol">
       <section aria-labelledby="t-live"><h3 id="t-live">Deployed now</h3>
@@ -232,6 +238,12 @@ leafy.register('throne', (() => {
     setTimeout(load, 0);           // after the hold has let go of its button, so the redraw isn't held back
     return ok;                     // a hold's onDone: false makes Argus wince instead of nod (Elaia 4.20)
   }
+  // a button that asks Zeus and stays on the page: off until he has answered, then back, with the keyboard focus if it had it
+  async function once(b, path, body, done) {
+    const had = document.activeElement === b; b.disabled = true;
+    await ask(path, body, done);
+    b.disabled = false; if (had && document.activeElement === document.body) b.focus();
+  }
   function wire() {
     $$('.ask').forEach(li => {
       const r = S.asks.find(x => x.id === li.dataset.id); if (!r) return;
@@ -257,7 +269,7 @@ leafy.register('throne', (() => {
       const no = $('.no', li), form = $('.why', li);
       no.onclick = () => { const open = form.hidden; form.hidden = !open; no.setAttribute('aria-expanded', String(open)); if (open) $('input:checked', form).focus(); };
       $('.keep', form).onclick = () => { form.hidden = true; no.setAttribute('aria-expanded', 'false'); no.focus(); };
-      form.onsubmit = ev => { ev.preventDefault(); const why = $('input:checked', form).value; form.hidden = true;   // an open form holds redraws back
+      form.onsubmit = ev => { ev.preventDefault(); const why = $('input:checked', form).value; $('.keep', form).click();   // an open form holds redraws back
         ask('decline', {id: r.id, reason: why}, `Declined ${name(r)} ${ver(r)} (${why}). Nothing was deployed.`, li, x => A.fx.pieces(x)); };
     });
     $$('.live').forEach(li => {
@@ -265,11 +277,11 @@ leafy.register('throne', (() => {
       if (other) other.onclick = () => { const box = $('.fold', li), open = box.hidden; box.hidden = !open; other.setAttribute('aria-expanded', String(open));
         other.textContent = open ? 'Hide other actions' : 'Other actions'; if (open) openOther.add(d.repo); else openOther.delete(d.repo); };
       const ag = $('.again', li);
-      if (ag) ag.onclick = () => { ag.disabled = true; ask('recheck', {repo: d.repo, again: true}, `${name(d)} ${ver(d.deployed)} now needs your yes.`); };
+      if (ag) ag.onclick = () => once(ag, 'recheck', {repo: d.repo, again: true}, `${name(d)} ${ver(d.deployed)} now needs your yes.`);
       const b = $('.back', li); if (!b) return;
       A.holdConfirm(b, () => ask('rollback', {repo: d.repo, sha: b.dataset.sha}, `Rolling ${name(d)} back to ${ver(d.previous)}.`, li, x => A.fx.bolt(x)));
     });
-    $$('button.re').forEach(b => b.onclick = () => { b.disabled = true; ask('recheck', {repo: b.dataset.repo}, `Zeus checked main of ${b.dataset.repo.split('/').pop()}.`); });
+    $$('button.re').forEach(b => b.onclick = () => once(b, 'recheck', {repo: b.dataset.repo}, `Zeus checked main of ${b.dataset.repo.split('/').pop()}.`));
     $$('button.log').forEach(b => b.onclick = () => toggleLog(b.closest('.hrow'), b));
     $$('[data-f]').forEach(b => b.onclick = () => { filter = b.dataset.f; draw(); });
     const older = $('#t-older'); if (older) older.onclick = () => { olderOpen = !olderOpen; draw(); };
@@ -291,8 +303,7 @@ leafy.register('throne', (() => {
     const res = await A.get('');
     if (!ROOT || !ROOT.isConnected) return;
     if (!res.ok) { ROOT.innerHTML = `<div class="empty"><b>The Throne can't read Zeus right now.</b> Elaia's server didn't answer (${res.status || 'no answer'}). It tries again in 15 seconds.</div>`; return; }
-    const busy = $('.hold.holding, .hold.done, form.why:not([hidden])');
-    const fresh = JSON.stringify(res.data), changed = !S || fresh !== JSON.stringify(S);
+    const busy = $('.hold.holding, .hold.done, .hold.hold-armed, form.why:not([hidden]), button:not(.hold):active, summary:active');
     const was = S ? S.deploying.map(r => r.id) : [];
     const before = Object.fromEntries((S ? S.deploying : []).map(r => [r.id, (r.stages || []).map(s => s.state)]));   // each stage's state at the last look
     S = res.data;
@@ -301,7 +312,8 @@ leafy.register('throne', (() => {
       const st = (S.history.find(r => r.id === id) || {}).state;
       if (st && A.argus) A.argus.react(st === 'deployed' ? 'nod' : ['failed', 'rolled-back'].includes(st) ? 'wince' : 'rest');
     }
-    if ((changed || stale) && !busy) { draw(); stale = false; } else if (changed) stale = true;   // never redraw under a hold or an open form
+    // built again only for news, so a card stays under the eye, the focus and the finger; never under a hold, a press or an open form
+    if (!busy && (facts(S) !== drawn || !$('.throne'))) draw(); else tick();
     // a deploy you are watching moves on: the stage that just finished glints (Elaia 4.18, api.fx) and Argus glances at the one
     // running now for a moment (Elaia 4.20, api.argus.watch). Only for stages seen before, so opening the page mid-deploy stays still
     if (!busy) S.deploying.filter(r => r.id in before).forEach(r => (r.stages || []).forEach((s, k) => {

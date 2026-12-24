@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+- **The Throne page is built again only for news.** Every look at Zeus (each 15 seconds, and after each button) replaced all cards even when nothing had changed, because the time of the look counted as a change. A press at that moment could be lost, and the keyboard focus could fall off the page. Now the cards stay, and the times on them ("3 h ago") move on in place.
+- **A Deploy armed by a click** (a screen reader's or a switch's) and a button under a finger are never replaced, also while another program deploys. Before, the armed Deploy went back to its start within 2 seconds, so the second click could not confirm.
+- **Check main again and Install ... again** keep the keyboard focus after Zeus has answered.
+
 ## 0.8.3 – 2026-12-24
 Zeus asks only for real decisions. The hold, "one yes for one exact commit" and the allowlist are as they were.
 - **No yes for what is already installed.** A request for the commit Zeus deployed last, while the program's health address answers with that version, is recorded as `refused` with the reason `already installed`: no card, no "needs you" on Home. In any doubt he still asks: the same version from another commit, a program that does not answer or runs another version, a repository without a `health.http` address.
