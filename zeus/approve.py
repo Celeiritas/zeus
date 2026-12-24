@@ -115,6 +115,24 @@ def by_words(by):
     return "from %s (Janus named no login)" % (name("node") or name("ip") or "an unknown address")
 
 
+def write_yes(store, rec, line, now):
+    """The yes, in the record and then in the signed log; call it with the store's lock held. In that order: a kill in
+    between leaves an approved record without its line, which deploy-run refuses and everyone sees as failed. The other
+    way round it would leave a signed yes that nothing shows. LogError when it cannot be signed (nothing changed) or not
+    be logged (the record then says that the deploy did not start)."""
+    entry = log.sign(line)
+    rec["state"] = "approved"
+    rec.pop("reason", None)
+    rec["approval"] = {"decision": "approved", "by": line["by"], "at": entry["t"], "janus": "allowed", "sig": entry["sig"]}
+    store.write(rec)
+    try:
+        log.add(store, entry, when=now)
+    except OSError as e:
+        rec["deploy"] = {"started": False, "error": "the approval could not be logged: %s" % e, "at": queue.stamp(now)}
+        store.write(rec)
+        raise log.LogError("the approval could not be logged (%s), so nothing was deployed; ask again." % e)
+
+
 def approve(store, cfg, rid, sha, user, ip, now=None, via="elaia", out=None, confirm=None):
     """The approval. Returns the exit status: 0 approved and the deploy started · 1 refused or held (the reason was
     printed and, for Janus's verdicts, kept on the record). Over ssh, user is None (Janus takes it from whois), sha may
@@ -206,13 +224,9 @@ def approve(store, cfg, rid, sha, user, ip, now=None, via="elaia", out=None, con
     if repo.staged:
         line.update(kind=config.STAGED, pack={"sha256": rec["pack"]["sha256"], "size": rec["pack"]["size"]})
     try:
-        with store.lock():                      # one step: still waiting, the signed line, approved
+        with store.lock():                      # one step: still waiting, approved, the signed line
             store.check(rid, "approved")
-            entry = log.append(store, line, when=now)
-            rec["state"] = "approved"
-            rec.pop("reason", None)
-            rec["approval"] = {"decision": "approved", "by": by, "at": entry["t"], "janus": "allowed", "sig": entry["sig"]}
-            store.advance(rec)
+            write_yes(store, rec, line, now)
     except queue.Moved as e:
         return moved(e.state)
     except log.LogError as e:

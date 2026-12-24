@@ -6,6 +6,8 @@ import gc
 import io
 import json
 import os
+import threading
+import time
 from datetime import timedelta
 from unittest import mock
 
@@ -238,7 +240,47 @@ class RollbackTest(DeployBase):
         self.assertEqual(self.deploy(rec["id"]), 0, self.out)
         self.assertEqual((self.store.read(rec["id"])["state"], self.state()["deployed"]["sha"]), ("deployed", sha))
 
+    # a no after the yes, before the run began
+    def no(self, rid):
+        return commands.decline(self.store, rid, "not-now", now=NOW + timedelta(minutes=3), out=self.out.append)
+
+    def test_a_no_wins_over_a_yes_that_has_not_started(self):
+        sha, rec = self.approved()
+        self.assertEqual(self.no(rec["id"]), 0, self.out)
+        self.assertEqual(self.deploy(rec["id"]), 0, "the owner said no: nothing failed")
+        self.assertIn("is declined; nothing was run", self.out[-1])
+        self.assertEqual((self.store.read(rec["id"])["state"], self.marker.exists(), self.alert.exists()), ("declined", False, False))
+        self.assertEqual([e["action"] for _, _, e in log.entries(self.store)], ["deploy", "decline"])
+
+    def test_a_no_at_the_very_last_moment_wins_too(self):
+        sha, rec = self.approved()
+        real = deploy.approved_in_log
+        with mock.patch.object(deploy, "approved_in_log", lambda s, r: self.no(r["id"]) == 0 and real(s, r)):
+            self.assertEqual(self.deploy(rec["id"]), 0)
+        self.assertEqual((self.store.read(rec["id"])["state"], self.marker.exists()), ("declined", False))
+
+    def test_a_no_comes_too_late_once_it_deploys(self):
+        sha, rec = self.approved()
+        real, said = deploy.run_script, []
+        with mock.patch.object(deploy, "run_script", lambda *a: said.append(self.no(rec["id"])) or real(*a)):
+            self.assertEqual(self.deploy(rec["id"]), 0, self.out)
+        self.assertEqual((said, self.store.read(rec["id"])["state"]), ([1], "deployed"))
+
     # a run that was cut off
+    def test_a_run_holds_its_own_lock_while_it_waits_for_its_turn(self):
+        sha, rec = self.approved()
+        own = self.store.run_lock(rec["id"])
+        with queue.Lock(self.data / "lock"):
+            t = threading.Thread(target=lambda: self.deploy(rec["id"]), daemon=True)
+            t.start()
+            end = time.monotonic() + 20
+            while not queue.lock_held(own) and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertEqual([r["id"] for r in self.store.runs(NOW + timedelta(days=1))[0]], [rec["id"]])
+        t.join(120)
+        self.assertEqual(self.store.read(rec["id"])["state"], "deployed")
+        self.assertFalse(queue.lock_held(own))
+
     def test_a_new_run_closes_the_ones_that_were_cut_off(self):
         """The lock is one for all repositories: whoever holds it knows that no other deploying record is alive."""
         sha, rec = self.approved()
@@ -284,6 +326,36 @@ class RollbackTest(DeployBase):
         with mock.patch.object(approve, "start_deploy", start):
             self.roll()
         self.assertEqual(self.rollback_record()["state"], "failed")
+
+    def test_two_rollbacks_in_one_second_are_two_records(self):
+        self.live("4.9.0", "4.9.1")
+        real, codes = approve.Janus.run, []
+
+        def run(janus):                                        # the second one comes in while Janus looks at the first
+            with mock.patch.object(approve.Janus, "run", real):
+                codes.append(self.roll())
+            return real(janus)
+        with mock.patch.object(approve.Janus, "run", run):
+            codes.append(self.roll())
+        self.assertEqual(codes, [0, 0], self.out)
+        ids = sorted(r["id"] for r in self.store.pending(("approved",)))
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(sorted(e["id"] for _, _, e in log.entries(self.store) if e["action"] == "rollback"), ids)
+        self.assertEqual([self.deploy(ids[0]), self.deploy(ids[1])], [0, 1])
+        self.assertEqual([self.store.read(i)["state"] for i in ids], ["deployed", "failed"])
+        self.assertEqual(self.state()["deployed"]["version"], "4.9.0")
+
+    def test_a_rollback_is_written_in_one_step_under_the_lock_and_before_its_line(self):
+        self.live("4.9.0", "4.9.1")
+        held, order, lock = [], [], self.data / "queue.lock"
+        write, add = queue.Store.write, log.add
+        with mock.patch.object(queue.Store, "write", lambda s, r: (held.append(queue.lock_held(lock)), order.append("record"), write(s, r))[2]), \
+             mock.patch.object(log, "add", lambda *a, **k: (held.append(queue.lock_held(lock)), order.append("line"), add(*a, **k))[2]):
+            self.assertEqual(self.roll(), 0, self.out)
+        self.assertEqual((set(held), order[:2]), ({True}, ["record", "line"]))
+        with mock.patch.dict(os.environ, {"ZEUS_FAKE_JANUS": "failed"}):
+            self.roll(now=NOW + timedelta(hours=2))
+        self.assertEqual(len([r for r in self.store.history() if r.get("action") == "rollback" and r["state"] == "failed"]), 1)
 
     # the line Zeus prints (issue #27's twin): who approved it, as the signed line has it
     def test_the_rollback_line_names_who_approved_it(self):

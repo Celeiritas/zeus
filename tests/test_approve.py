@@ -11,7 +11,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
-from zeus import approve, commands, config, init, log, queue
+from zeus import approve, commands, config, deploy, init, log, queue
 from tests.test_queue import EXAMPLE, NOW, ROOT, Remote, git
 
 FIX = ROOT / "tests" / "fixtures"
@@ -306,12 +306,34 @@ class ApproveTest(ApproveBase):
         with mock.patch.object(approve.Janus, "run", note("janus", approve.Janus.run)), \
              mock.patch.object(queue.Fetch, "run", note("fetch", queue.Fetch.run)), \
              mock.patch.object(approve, "start_deploy", note("start", approve.start_deploy)), \
-             mock.patch.object(log, "append", note("line", log.append)), \
+             mock.patch.object(log, "add", note("line", log.add)), \
              mock.patch.object(queue.Store, "write", note("write", queue.Store.write)):
             code = approve.approve(self.store, self.cfg, rec["id"], sha, USER, IP, now=NOW + timedelta(minutes=3),
                                    confirm=note("typed yes", lambda r: True))
         self.assertEqual(code, 0)
         self.assertEqual(held, {"janus": {False}, "fetch": {False}, "start": {False}, "typed yes": {False}, "line": {True}, "write": {True}})
+
+    def test_a_kill_around_the_signed_line_never_leaves_a_yes_unnoticed(self):
+        """Record first, then the line: what is missing after a kill is the line, and deploy-run runs nothing without it."""
+        sha, rec = self.pending()
+        with mock.patch.object(log, "add", side_effect=SystemExit("killed")), self.assertRaises(SystemExit):
+            self.approve(rec["id"], sha)
+        self.assertEqual((self.store.read(rec["id"])["state"], log.entries(self.store), self.runs()), ("approved", [], []))
+        out = []
+        self.assertEqual(deploy.run(self.store, self.cfg, rec["id"], out=out.append), 1)
+        self.assertIn("has no signed approval in the log; nothing was run", out[-1])
+        doc = commands.status(self.store, self.cfg, now=queue.now_local() + timedelta(hours=1))
+        self.assertEqual([(r["id"], r["state"], r["reason"]) for r in doc["history"]],
+                         [(rec["id"], "failed", "approved, but the deploy never ran")])
+
+    def test_a_yes_that_cannot_be_logged_starts_nothing(self):
+        sha, rec = self.pending()
+        with mock.patch.object(log, "add", side_effect=OSError(28, "No space left on device")):
+            self.assertEqual(self.approve(rec["id"], sha), 1)
+        self.assertEqual((log.entries(self.store), self.runs()), ([], []))
+        self.assertIn("No space left on device", self.out[-1])
+        doc = commands.status(self.store, self.cfg, now=NOW + timedelta(minutes=4))
+        self.assertEqual([r["state"] for r in doc["history"]], ["failed"], "said at once, and a new request can ask again")
 
     def test_a_deploy_that_ended_at_once_keeps_its_end(self):
         sha, rec = self.pending()
