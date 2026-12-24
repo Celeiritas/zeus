@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0 – 2026-12-24
+The gate and the units of root actions (Z3, zeus-root 0.2.0). Still nothing is installed and nothing runs on a server; Zeus itself is unchanged.
+- **The gate** (`root/zeus_root_gate/`): passes messages between the key page and root's inbox. Every request meets the rules of design §16.4 step 5 in their order: the other end is root's, POST and size, the key page's exact origin, the body, the device and the login, the owner, the limits. Then one of six calls (contract §8c). It hands root whole records only, keeps key refs and never a key id, loads neither `cryptography` nor `zeus`, and ends after two idle minutes.
+- **The units** (`root/units/`): the gate's socket and service, the path that starts the runner, the runner, the reach timer and its service, the boot service, the account and the folders. The gate may write to three folders and has no network but this machine.
+- **The wait is on disk before the script starts.** A script that can cut the phone off can cut root off too. A start that dies in the middle is put back by the next start, tick or boot. Deadlines, and the delay for a game, also count on the seconds since this boot, so a clock that is set back never makes a put-back late.
+- **After a restart the phone can still check in:** the boot writes the result of a wait that goes on again.
+- **A runner that fails every time** waits 10 s before it ends, because its path unit has no start limit.
+- **Open, for the owner (design §16.9):** a program of the normal user can look like Tailscale Serve to the gate. It cannot start an action, but it can send a check-in. To be settled before an install.
+- **`scripts/build-root.sh`** builds the two programs as one file each. **`tests/units/run.sh`** runs the units under a real, throwaway systemd (needs root).
+
 ## 0.8.3 – 2026-12-24
 Zeus asks only for real decisions. The hold, "one yes for one exact commit" and the allowlist are as they were.
 - **No yes for what is already installed.** A request for the commit Zeus deployed last, while the program's health address answers with that version, is recorded as `refused` with the reason `already installed`: no card, no "needs you" on Home. In any doubt he still asks: the same version from another commit, a program that does not answer or runs another version, a repository without a `health.http` address.
