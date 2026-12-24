@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -16,7 +17,9 @@ MESSAGE_TYPE = "deploy-request"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 PENDING = "pending"
 WAITING = ("pending", "held")      # held: approved by the owner, Janus failed to answer; approvable again
-# Terminal states live in queue/.done/ (never deleted); only pending records sit in queue/ itself.
+RUNNING = ("approved", "deploying")
+START_S = 120                      # after the yes, a deploy-run may take this long to start and take the lock
+# Terminal states live in queue/.done/ (never deleted); waiting and running records sit in queue/ itself.
 DONE = ("refused", "superseded", "expired", "declined", "deployed", "failed", "rolled-back")
 MESSAGE_MAX = 64 * 1024
 STAGED_ONLY = ("%s is a staged-pack repository: its deploys come only from a pack staged on the server and "
@@ -42,15 +45,66 @@ def parse_time(text):
     return t if t.tzinfo else t.astimezone()
 
 
+# ---- locks -----------------------------------------------------------------------------------------------------------
+class Lock:
+    """An exclusive lock on a file; whoever comes second waits. The system lets go of it when its process ends, however
+    that ends."""
+    def __init__(self, path):
+        self.path, self.f = Path(path), None
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.f = open(self.path, "a+")
+        try:
+            import fcntl
+            fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
+        except ImportError:                              # a Windows PC running the tests
+            import msvcrt
+            while True:
+                try:
+                    msvcrt.locking(self.f.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.2)
+        return self
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+
+def lock_held(path):
+    """Does somebody hold that Lock now? Looks without waiting; plugin/plugin.py has the same few lines."""
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return False
+    with f:
+        try:
+            try:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except ImportError:
+                import msvcrt
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            return True
+    return False
+
+
 # ---- the store -------------------------------------------------------------------------------------------------------
 class Store:
-    """queue/<id>.json (pending) and queue/.done/<id>.json (terminal) under the data folder."""
+    """queue/<id>.json (waiting or running) and queue/.done/<id>.json (terminal) under the data folder."""
     def __init__(self, data=None):
         self.data = Path(data) if data else init.data_path()
         self.requests = self.data / "requests"
         self.queue = self.data / "queue"
         self.done = self.queue / ".done"
         self.mirrors = self.data / "mirrors"
+
+    def lock(self):
+        """Held while a request is admitted, so nothing changes between the check and the write. Never over a fetch."""
+        return Lock(self.data / "queue.lock")
 
     def make_folders(self):
         for p in (self.requests, self.queue, self.done, self.mirrors):
@@ -90,6 +144,21 @@ class Store:
                 recs.append(rec)
         return recs
 
+    def runs(self, now=None):
+        """(running, cut off): the approved and deploying records, newest first. A deploy-run holds <data>/lock for as
+        long as it lives, so once the start is over, a record without that lock belongs to a run that a reboot or a kill
+        ended. Those come back as failed, with the reason; the record itself is not changed. The Throne goes by the same
+        rule (plugin/plugin.py, run_ended())."""
+        now, held = now or now_local(), lock_held(self.data / "lock")
+        running, cut = [], []
+        for rec in self.pending(RUNNING):
+            why = run_ended(rec, now, held)
+            if why:
+                cut.append(dict(rec, state="failed", reason=why))
+            else:
+                running.append(rec)
+        return running, cut
+
     def history(self):
         """Everything in .done/, newest first."""
         recs = []
@@ -101,12 +170,18 @@ class Store:
         return recs
 
     def deployed(self, repo_key):
-        """state/<repo>.json (written by the deploy, 0.3), or None before the first deploy."""
+        """state/<repo>.json (written by the deploy, 0.3), or None before the first deploy. Its shape is checked here and
+        nowhere else: an entry Zeus would not write (no commit, a version that is not text) counts as none."""
         p = self.data / "state" / (repo_key.replace("/", "--") + ".json")
         try:
-            return json.loads(p.read_text(encoding="utf-8"))
+            doc = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
+        if not isinstance(doc, dict):
+            return None
+        history = doc.get("history") if isinstance(doc.get("history"), list) else []
+        return dict(doc, deployed=_entry(doc.get("deployed")), previous=_entry(doc.get("previous")),
+                    history=[h for h in history if _entry(h)])
 
     def new_id(self, name, sha7, t):
         base = "%s-%s-%s" % (t.strftime("%Y%m%d-%H%M%S"), name, sha7)
@@ -115,6 +190,25 @@ class Store:
             n += 1
             id = "%s-%d" % (base, n)
         return id
+
+
+def _entry(e):
+    """One entry of state/<repo>.json when it has the shape Zeus writes, else None."""
+    good = isinstance(e, dict) and isinstance(e.get("sha"), str) and SHA.match(e["sha"]) \
+        and (e.get("version") is None or isinstance(e["version"], str))
+    return e if good else None
+
+
+def run_ended(rec, now, held):
+    """Why an approved or deploying record is not running any more, or None while it is. held: somebody has the lock."""
+    run = rec.get("deploy") if isinstance(rec.get("deploy"), dict) else {}
+    if run.get("started") is False:
+        return "approved, but the deploy did not start: %s" % run.get("error")
+    approval = rec.get("approval") if isinstance(rec.get("approval"), dict) else {}
+    began = parse_time(run.get("run_started") or run.get("at") or approval.get("at"))
+    if held or (began and now - began < timedelta(seconds=START_S)):
+        return None
+    return "the deploy was cut off before it ended" if rec["state"] == "deploying" else "approved, but the deploy never ran"
 
 
 # ---- git, the one place it is called -------------------------------------------------------------------------------
@@ -240,7 +334,7 @@ def process(store, cfg, now=None, out=None):
     for path in sorted(store.requests.iterdir()):
         if not path.is_file():
             continue
-        rec = one(store, cfg, path, now)
+        rec = one(store, cfg, path, now, out)
         written.append(rec)
         try:
             path.unlink()
@@ -251,63 +345,109 @@ def process(store, cfg, now=None, out=None):
     return written
 
 
-def one(store, cfg, path, now):
+def one(store, cfg, path, now, out=None):
     """One request file to one record. Refusals are records too, so the History shows what arrived and why it stopped."""
     msg, why = read_message(path)
     name = re.sub(r"[^A-Za-z0-9._-]", "", path.stem.split("-")[0]) or "request"
     if msg is None:
         return store.write(_record(store.new_id(name, "nosha", now), None, now, cfg, state="refused",
                                    reason="%s: %s" % (path.name, why)))
-    return admit(store, cfg, msg, now, name)
+    return admit(store, cfg, msg, now, name, out=out)
 
 
-def admit(store, cfg, msg, now, name="request", again=False):
-    """One message (from a file, or made by `zeus request`) to one record: field check, allowlist, duplicate, already
-    installed (unless the owner asked for it `again`), fetch, on-main, diff, supersede. Every outcome is a record."""
+class NotNow(Exception):
+    """`zeus request --again` cannot ask now; the message says why. No record is made."""
+
+
+def refusal(store, cfg, msg, now, again=False, out=None):
+    """The one decision whether a message may ask: (why not, which repeat it is), or (None, None) when it may. Field
+    check, allowlist, then what the queue and state/ say at this moment, so call it with the store's lock held."""
     from zeus import deploy                     # deploy imports this module
     bad = field_errors(msg)
-    sha = msg.get("sha") if isinstance(msg.get("sha"), str) else ""
-    repo_key = msg.get("repo") if isinstance(msg.get("repo"), str) else "?"
-    name = repo_key.split("/")[-1] or name
-    rid = store.new_id(name, (sha[:7] if SHA.match(sha) else "nosha"), now)
     if bad:
-        return store.write(_record(rid, msg, now, cfg, state="refused", reason="; ".join(bad)))
+        return "; ".join(bad), None
     if cfg is None:
-        return store.write(_record(rid, msg, now, cfg, state="refused",
-                                   reason="repos.json has errors; run `zeus check-config`. Nothing was fetched."))
-    repo = cfg.repos.get(repo_key)
+        return "repos.json has errors; run `zeus check-config`. Nothing was fetched.", None
+    key, sha = msg["repo"], msg["sha"]
+    repo = cfg.repos.get(key)
     if repo is None:
-        return store.write(_record(rid, msg, now, cfg, state="refused",
-                                   reason="%s is not in repos.json; nothing was fetched" % repo_key))
+        return "%s is not in repos.json; nothing was fetched" % key, None
     if repo.staged:
-        return store.write(_record(rid, msg, now, cfg, state="refused", reason=STAGED_ONLY % repo_key))
-    for older in store.pending(WAITING):
-        if older["repo"] == repo_key and older["sha"] == sha:
-            return store.write(_record(rid, msg, now, cfg, state="refused",
-                                       reason="already waiting as %s; nothing was fetched" % older["id"]))
+        return STAGED_ONLY % key, None
+    expire(store, now, out)                     # an expired request waits for nothing, so it is no duplicate either
+    waiting = [r for r in store.pending(WAITING) if r["repo"] == key]
+    if again:
+        check_again(store, key, sha, waiting, now)
+    for older in waiting:
+        if older["sha"] == sha:
+            return "already waiting as %s" % older["id"], "waiting"
     if not again and deploy.installed(store, repo, sha):
-        return store.write(_record(rid, msg, now, cfg, state="refused", reason=INSTALLED))
-    fetch = Fetch(store, repo)
+        return INSTALLED, "installed"
+    return None, None
+
+
+def check_again(store, key, sha, waiting, now):
+    """Raises NotNow when a card for the commit deployed last would replace, or later undo, something newer."""
+    name = key.split("/")[-1]
+    for rec in waiting:
+        if rec["sha"] != sha:
+            raise NotNow("%s %s is waiting for your yes; answer that first." % (name, rec["version"] or rec["sha"][:7]))
+    for rec in store.runs(now)[0]:
+        if rec["repo"] == key:
+            raise NotNow("Zeus is deploying %s %s now; ask again when that is done." % (name, rec["version"] or rec["sha"][:7]))
+    if ((store.deployed(key) or {}).get("deployed") or {}).get("sha") != sha:
+        raise NotNow("Zeus deployed another commit of %s meanwhile; ask again." % name)
+
+
+def admit(store, cfg, msg, now, name="request", again=False, out=None):
+    """One message (from a file, or made by `zeus request`) to one record. The decision (refusal()) is made twice: first
+    so that a repeat fetches nothing, then once more after the fetch, under the same lock as the write, because the
+    queue may have changed meanwhile. Every outcome is a record, except NotNow for `again` (the owner asked for the
+    installed commit once more)."""
+    sha = msg.get("sha") if isinstance(msg.get("sha"), str) else ""
+    name = (msg.get("repo") if isinstance(msg.get("repo"), str) else "").split("/")[-1] or name
+
+    def record(**more):                         # its id is free only while the lock is held
+        return _record(store.new_id(name, sha[:7] if SHA.match(sha) else "nosha", now), msg, now, cfg, **more)
+
+    with store.lock():
+        why, repeat = refusal(store, cfg, msg, now, again, out)
+        if why:
+            return store.write(record(state="refused", reason=why, repeat=repeat))
+    repo = cfg.repos[msg["repo"]]
+    facts, fetch = {}, Fetch(store, repo)
     if not fetch.run():
-        return store.write(_record(rid, msg, now, cfg, state="refused", reason=fetch.error))
-    rec = _record(rid, msg, now, cfg)
-    rec["verified"] = {"on_main": fetch.on_main(sha), "at": stamp(now_local())}
-    if not rec["verified"]["on_main"]:
-        rec["state"], rec["reason"] = "refused", "commit %s is not on %s of %s" % (sha[:7], config.BRANCH, repo_key)
-        return store.write(rec)
-    files, paths = fetch.changed(msg.get("previous"), sha)
-    rec["files"] = files
-    rec["rules_changed"] = [p for p in paths if p in repo.rules]
+        why = fetch.error
+    else:
+        facts["verified"] = {"on_main": fetch.on_main(sha), "at": stamp(now_local())}
+        if facts["verified"]["on_main"]:
+            facts["files"], paths = fetch.changed(msg.get("previous"), sha)
+            facts["rules_changed"] = [p for p in paths if p in repo.rules]
+        else:
+            why = "commit %s is not on %s of %s" % (sha[:7], config.BRANCH, repo.key)
+    with store.lock():
+        if not why:
+            why, repeat = refusal(store, cfg, msg, now, again, out)
+        rec = record(state="refused", reason=why, repeat=repeat) if why else record()
+        rec.update(facts)
+        store.write(rec)
+        if not why:
+            supersede(store, rec)
+        return rec
+
+
+def supersede(store, rec):
+    """The new request takes the place of the ones that wait for the same repository. The new record is written first:
+    a crash in between leaves two cards, never none."""
     for older in store.pending(WAITING):
-        if older["repo"] == repo_key and older["id"] != rid:
+        if older["repo"] == rec["repo"] and older["id"] != rec["id"]:
             older["state"] = "superseded"
-            older["superseded_by"] = {"id": rid, "version": rec["version"], "sha": sha}
-            older["reason"] = "replaced by %s" % (rec["version"] or sha[:7])
+            older["superseded_by"] = {"id": rec["id"], "version": rec["version"], "sha": rec["sha"]}
+            older["reason"] = "replaced by %s" % (rec["version"] or rec["sha"][:7])
             store.write(older)
-    return store.write(rec)
 
 
-def _record(rid, msg, now, cfg, state=PENDING, reason=None):
+def _record(rid, msg, now, cfg, state=PENDING, reason=None, repeat=None):
     msg = msg or {}
     seen = parse_time(msg.get("seen")) or now
     hours = cfg.expire_hours if cfg else config.DEFAULTS["expire_hours"]
@@ -319,6 +459,8 @@ def _record(rid, msg, now, cfg, state=PENDING, reason=None):
            "verified": {"on_main": False, "at": None}, "approval": None, "deploy": None}
     if reason:
         rec["reason"] = reason
+    if repeat:
+        rec["repeat"] = repeat                  # "installed" or "waiting": nothing was asked and nothing went wrong
     return rec
 
 

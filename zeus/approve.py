@@ -300,11 +300,11 @@ def deploy(store, cfg, name, who, now=None, out=None, confirm=None):
     rec = commands.request(store, cfg, key, now=now, out=out)
     if rec is None:
         return 1
-    if rec["state"] == "refused" and rec.get("reason", "").startswith("already waiting as "):
+    if rec.get("repeat") == "waiting":
         waiting = [r for r in store.pending(queue.WAITING) if r["repo"] == key and r["sha"] == rec["sha"]]
         if waiting:
             rec = waiting[0]
-    if rec.get("reason") == queue.INSTALLED:
+    if rec.get("repeat") == "installed":
         out("To install it once more: zeus request %s --again, then zeus approve <id>." % key)
     if rec["state"] not in (queue.PENDING, HELD):
         return 1

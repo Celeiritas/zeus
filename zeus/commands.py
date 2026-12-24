@@ -11,6 +11,7 @@ from zeus import config, log, queue, version
 
 REASON = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 CHANGELOG_LINES = 10
+HISTORY = 10          # rows `zeus status` shows; everything stays in queue/.done/
 
 
 def _blob(fetch, sha, name):
@@ -35,9 +36,9 @@ def changelog_lines(text):
 
 def request(store, cfg, repo_key, now=None, out=None, again=False):
     """A record for the current main of an allowlisted repository, through the same admission as a Hermes message;
-    with again, for the commit Zeus deployed last, so it can be installed once more. That one can be older than a request
-    that waits, so it never replaces one. Returns the record, or None when there is none (unknown repository, broken
-    config, a failed fetch, nothing to install again, another request waits)."""
+    with again, for the commit Zeus deployed last, so it can be installed once more. Returns the record, or None when
+    there is none (unknown repository, broken config, a failed fetch, nothing to install again, or not now: another
+    request waits or a deploy runs)."""
     now = now or queue.now_local()
     out = out or (lambda s: None)
     if cfg is None or repo_key not in cfg.repos:
@@ -48,23 +49,16 @@ def request(store, cfg, repo_key, now=None, out=None, again=False):
         out("zeus request: " + queue.STAGED_ONLY % repo_key + ".")
         return None
     store.make_folders()
-    queue.expire(store, now)
     fetch = queue.Fetch(store, repo)
     if not fetch.run():
         out("zeus request: " + fetch.error)
         return None
-    deployed = store.deployed(repo_key) or {}
-    previous = ((deployed.get("deployed") or {}).get("sha")) if isinstance(deployed.get("deployed"), dict) else None
+    previous = ((store.deployed(repo_key) or {}).get("deployed") or {}).get("sha")
     if again:
         sha = previous
         if not sha:
             out("zeus request: Zeus has not deployed %s yet; there is nothing to install again." % repo_key)
             return None
-        for waiting in store.pending(queue.WAITING):
-            if waiting["repo"] == repo_key and waiting["sha"] != sha:
-                out("zeus request: %s %s is waiting for your yes; answer that first."
-                    % (repo_key.split("/")[-1], waiting["version"] or waiting["sha"][:7]))
-                return None
     else:
         code, sha, err = queue.git(["rev-parse", "refs/remotes/origin/" + config.BRANCH], cwd=fetch.where)
         sha = sha.strip()
@@ -74,12 +68,16 @@ def request(store, cfg, repo_key, now=None, out=None, again=False):
     code, subject, err = queue.git(["log", "-1", "--format=%s", sha], cwd=fetch.where)
     ver = _blob(fetch, sha, "VERSION")
     msg = {"type": queue.MESSAGE_TYPE, "repo": repo_key, "sha": sha,
-           "previous": previous if previous and queue.SHA.match(previous) else None,
+           "previous": previous,
            "subject": subject.strip() if code == 0 else "", "version": (ver or "").strip(), "checks": "none",
            "changelog": changelog_lines(_blob(fetch, sha, "CHANGELOG.md")), "seen": queue.stamp(now)}
-    rec = queue.admit(store, cfg, msg, now, again=again)
+    try:
+        rec = queue.admit(store, cfg, msg, now, again=again)
+    except queue.NotNow as e:
+        out("zeus request: %s" % e)
+        return None
     out("Nothing new: %s %s is already installed." % (repo_key.split("/")[-1], rec["version"] or sha[:7])
-        if rec.get("reason") == queue.INSTALLED else queue.line(rec))
+        if rec.get("repeat") == "installed" else queue.line(rec))
     return rec
 
 
@@ -120,17 +118,16 @@ def status(store, cfg, now=None):
     """The status document (docs/contract.md): deployed per repository, the queue, what is deploying, history."""
     now = now or queue.now_local()
     pending = queue.listing(store, now)
-    history = store.history()
-    deployed = {}
-    for key in (cfg.repos if cfg else {}):
-        st = store.deployed(key)
-        deployed[key] = (st or {}).get("deployed") if isinstance(st, dict) else None
-    deploying = [r for r in history if r.get("state") in ("approved", "deploying")]
+    running, cut = store.runs(now)
+    ended = store.history()
+    history = sorted(cut + [r for r in ended if not r.get("repeat")], key=lambda r: str(r.get("id")), reverse=True)
+    deployed = {key: (store.deployed(key) or {}).get("deployed") for key in (cfg.repos if cfg else {})}
     return {"zeus": version(), "at": queue.stamp(now),
             "deployed": deployed,
             "queue": pending,
-            "deploying": deploying,
-            "history": [r for r in history if r.get("state") not in ("approved", "deploying")][:10],
+            "deploying": running,
+            "history": history[:HISTORY],
+            "repeat_count": len([r for r in ended if r.get("repeat")]),
             "line": status_line(deployed, pending)}
 
 
@@ -156,6 +153,9 @@ def text(doc):
                                               if d else "nothing deployed by Zeus yet"))
     for r in doc["history"]:
         lines.append("  history   " + queue.line(r))
+    n = doc["repeat_count"]
+    if n:
+        lines.append("  repeats   %d request%s for what was installed or waiting already" % (n, "" if n == 1 else "s"))
     return "\n".join(lines)
 
 

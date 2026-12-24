@@ -223,8 +223,38 @@ class QueueTest(unittest.TestCase):
         self.message(sha)
         recs, out = self.run_queue()
         self.assertEqual(recs[0]["state"], "refused")
-        self.assertEqual(recs[0]["reason"], "already waiting as %s; nothing was fetched" % first["id"])
+        self.assertEqual(recs[0]["reason"], "already waiting as %s" % first["id"])
         self.assertEqual([r["id"] for r in self.store.pending()], [first["id"]])
+
+    def test_an_expired_request_does_not_stop_the_same_commit_from_asking_again(self):
+        sha = self.remote.commit("4.9.0")
+        self.message(sha)
+        first = self.run_queue()[0][0]
+        later = NOW + timedelta(hours=73)                      # nothing listed the queue since: the record still says pending
+        self.message(sha, seen=later)
+        rec = self.run_queue(now=later)[0][0]
+        self.assertEqual(rec["state"], "pending", rec.get("reason"))
+        self.assertEqual([r["id"] for r in self.store.pending()], [rec["id"]])
+        self.assertEqual(self.store.read(first["id"])["state"], "expired")
+
+    def test_the_same_commit_arriving_during_the_fetch_makes_one_card(self):
+        """Hermes's message and a Check main again in the same second: two cards, or one record written over the other,
+        would both be wrong."""
+        sha = self.remote.commit("4.9.0")
+        msg = json.loads(self.message(sha).read_text())
+        real, inner = queue.Fetch.run, []
+
+        def run(fetch):
+            if not inner:
+                inner.append(None)
+                inner[0] = queue.admit(self.store, self.cfg, dict(msg), NOW)
+            return real(fetch)
+        with mock.patch.object(queue.Fetch, "run", run):
+            rec = self.run_queue()[0][0]
+        self.assertEqual((inner[0]["state"], rec["state"]), ("pending", "refused"))
+        self.assertEqual(rec["reason"], "already waiting as " + inner[0]["id"])
+        self.assertNotEqual(rec["id"], inner[0]["id"])
+        self.assertEqual([r["id"] for r in self.store.pending()], [inner[0]["id"]])
 
     # what is already installed
     def live(self, sha, version, answer=None):
@@ -272,6 +302,19 @@ class QueueTest(unittest.TestCase):
         self.cfg.repos["you/app"].health = {"exec": "zeus check-config"}             # says nothing about a version
         self.assertFalse(deploy.installed(self.store, self.cfg.repos["you/app"], sha))
         self.assertEqual(self.run_queue()[0][0]["state"], "pending")
+
+    def test_a_repeat_request_says_so_in_a_field(self):
+        sha = self.remote.commit("4.9.0")
+        self.message(sha)
+        self.assertNotIn("repeat", self.run_queue()[0][0])
+        self.message(sha)
+        self.assertEqual(self.run_queue(now=NOW + timedelta(minutes=1))[0][0]["repeat"], "waiting")
+        self.live(sha, "4.9.0", {"version": "4.9.0"})
+        self.message(sha)
+        self.assertEqual(self.run_queue(now=NOW + timedelta(hours=80))[0][0]["repeat"], "installed")
+        self.message(self.remote.commit("4.9.1", branch="feature/x"))
+        rec = self.run_queue(now=NOW + timedelta(hours=81))[0][0]
+        self.assertEqual((rec["state"], "repeat" in rec), ("refused", False), "a real refusal is not a repeat")
 
     # superseding and expiry
     def test_a_second_commit_supersedes_the_first(self):

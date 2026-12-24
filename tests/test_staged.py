@@ -221,10 +221,34 @@ class StageRequestTest(StagedBase):
         code, dup = self.ask("1.0.0", a)
         self.assertEqual((code, dup["state"]), (1, "refused"))
         self.assertIn("already waiting as " + first["id"], dup["reason"])
+        self.assertEqual(dup["repeat"], "waiting")
         b, second = self.staged_ok("1.1.0", now=NOW + timedelta(minutes=5))
         old = self.store.read(first["id"])
         self.assertEqual((old["state"], old["reason"]), ("superseded", "replaced by 1.1.0"))
         self.assertEqual(self.store.read(second["id"])["state"], "pending")
+
+    def test_an_expired_request_for_a_pack_does_not_stop_a_new_one(self):
+        sha, first = self.staged_ok("1.0.0")
+        later = NOW + timedelta(hours=73)
+        code, rec = self.ask("1.0.0", sha, now=later)
+        self.assertEqual((code, rec["state"]), (0, "pending"), rec.get("reason"))
+        self.assertEqual(self.store.read(first["id"])["state"], "expired")
+        self.assertEqual([r["id"] for r in self.store.pending()], [rec["id"]])
+
+    def test_the_same_request_arriving_while_the_pack_is_read_makes_one_card(self):
+        sha = self.commit("1.0.0")
+        self.pack("1.0.0", sha)
+        real, inner = queue.Fetch.run, []
+
+        def run(fetch):
+            if not inner:
+                inner.append(None)
+                inner[0] = self.ask("1.0.0", sha)[1]
+            return real(fetch)
+        with mock.patch.object(queue.Fetch, "run", run):
+            code, rec = self.ask("1.0.0", sha)
+        self.assertEqual((code, rec["state"], rec["repeat"]), (1, "refused", "waiting"))
+        self.assertEqual([r["id"] for r in self.store.pending()], [inner[0]["id"]])
 
     def test_hermes_messages_request_and_deploy_are_refused_for_a_staged_repository(self):
         sha = self.commit("1.0.0")
@@ -438,6 +462,21 @@ class StagedDeployTest(StagedBase):
         self.assertEqual(got["deploy"]["restored"], {"sha": a, "version": "1.0.0"})
         self.assertEqual(self.installs()[-1].split()[:4], ["rollback", "1.0.0", a, "prev=" + b])
         self.assertEqual(self.state()["deployed"]["sha"], a)
+
+    def test_the_installed_pack_asks_again_and_a_failure_puts_the_version_before_it_back(self):
+        a, first = self.approved_pack("1.0.0")
+        self.assertEqual(self.deploy(first["id"]), 0, self.out)
+        b, second = self.approved_pack("1.1.0", now=NOW + timedelta(minutes=10))
+        self.assertEqual(self.deploy(second["id"]), 0, self.out)
+        now = NOW + timedelta(minutes=20)
+        code, rec = self.ask("1.1.0", b, now=now)
+        self.assertEqual((code, rec["state"]), (0, "pending"), "a staged pack always asks")
+        self.assertEqual(self.approve(rec["id"], b, now=now + timedelta(minutes=1)), 0, self.out)
+        with mock.patch.dict(os.environ, {"FAKE_INSTALL": "fail-after"}):
+            self.assertEqual(self.deploy(rec["id"]), 1)
+        self.assertEqual(self.store.read(rec["id"])["deploy"]["restored"], {"sha": a, "version": "1.0.0"})
+        self.assertEqual(self.installs()[-1].split()[:4], ["rollback", "1.0.0", a, "prev=" + b])
+        self.assertEqual((self.state()["deployed"]["sha"], self.state()["previous"]), (a, None))
 
     def test_rollback_restores_the_previous_set_aside_copy(self):
         self.use_example()
