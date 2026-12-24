@@ -31,6 +31,8 @@ function askRec(id, extra = {}) {
   fs.writeFileSync(path.join(D, 'queue', id + '.json'), JSON.stringify(r));
 }
 const calls = () => { try { return fs.readFileSync(path.join(D, 'calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch (e) { return []; } };
+// While a card moves into place the browser reports 43.999996 for a 44 px button, so heights are rounded to a hundredth.
+const tall = async l => Math.round((await l.boundingBox()).height * 100) / 100;
 run(async b => {
   rec('20261023-090000-argus-ui-aaaaaaa');
   rec('20261023-080000-realm-ccccccc', {repo: 'you/realm', sha: 'c'.repeat(40), version: null, subject: 'Widen the inbox route', checks: 'none', files: 2, rules_changed: ['janus/routes.json']});
@@ -65,7 +67,7 @@ run(async b => {
   await p.evaluate(() => { window.moved = []; const a = Element.prototype.animate; Element.prototype.animate = function (k, o) { if (this.id === 'argus') moved.push(o && o.duration); return a.call(this, k, o); }; });
   const go = t.locator('button.go'), [x, y] = await center(go);
   check(await go.locator('.hold-label').textContent() === 'Deploy argus-ui 4.9.0' && /hold 3 seconds/.test(await go.getAttribute('aria-label')), 'the button is verb-first, names what it deploys, and says it must be held');
-  check((await go.boundingBox()).height >= 44, '44 px hit area');
+  check(await tall(go) >= 44, '44 px hit area');
   await p.mouse.move(x, y); await p.mouse.down(); await p.waitForTimeout(1000); await p.mouse.up(); await p.waitForTimeout(400);
   check(!calls().some(c => c[0] === 'approve'), 'a 1 s press sends nothing');
   await p.mouse.down(); await p.waitForTimeout(3300); await p.mouse.up();
@@ -137,7 +139,7 @@ run(async b => {
   check(Math.abs(await ph.locator('#t-wait').evaluate(e => e.closest('.tcol').getBoundingClientRect().x) - await ph.locator('#t-live').evaluate(e => e.closest('.tcol').getBoundingClientRect().x)) < 2, '375 px: one column');
   await shot(ph, 'throne-phone');
   check(await ph.locator('.tablet button.go .hold-ring').evaluate(e => getComputedStyle(e).display) === 'none', 'reduced motion: no ring on the hold');
-  check((await ph.locator('.tablet button.go').boundingBox()).height >= 44, 'phone: 44 px hit area');
+  check(await tall(ph.locator('.tablet button.go')) >= 44, 'phone: 44 px hit area');
 
   // ---- the decision inbox (0.5.0) ----
   const HOSTILE = '<img src=x onerror="window.pwned=1">"</script><b>Ship it?</b>';
@@ -200,7 +202,7 @@ run(async b => {
   const pr = await page(b, 375, 760); await pr.setExtraHTTPHeaders(WHO); await pr.emulateMedia({reducedMotion: 'reduce'});
   await pr.goto(BASE + 'throne'); await pr.locator('.ask').waitFor();
   check(await noOverflow(pr), '375 px: an ask with long words does not scroll sideways');
-  check((await pr.locator('.ask button.opt2').boundingBox()).height >= 44, '375 px: options have a 44 px hit area');
+  check(await tall(pr.locator('.ask button.opt2')) >= 44, '375 px: options have a 44 px hit area');
   await shot(pr, 'throne-asks-phone');
   await pr.evaluate(() => { window.glints = []; if (typeof fx === 'object') { const g = fx.glint; fx.glint = (el, o) => { glints.push(el.className); return g(el, o); }; } });
   await pr.locator('.ask button.opt2').click();
@@ -255,7 +257,7 @@ run(async b => {
   check(await more.getAttribute('aria-expanded') === 'true' && await card.locator('.fold').isVisible() && !/##|\*\*|`|[#*]/.test(shownNotes) && /Part 25/.test(shownNotes) && /code_3/.test(shownNotes),
     'opened, the notes read as text: no ##, ** or backtick left');
   check(await card.locator('.notes a').count() === 0 && /link 4 stays words/.test(shownNotes) && await card.locator('.notes b').count() === 25 && await card.locator('.notes code').count() >= 50, 'bold and code are styled text; a link keeps its words and is no link');
-  check((await card.locator('a.commit').boundingBox()).height >= 44, 'the commit link inside the fold is a 44 px target');
+  check(await tall(card.locator('a.commit')) >= 44, 'the commit link inside the fold is a 44 px target');
   if (process.env.SHOTS) await card.screenshot({path: path.join(process.env.SHOTS, 'card-412-notes-open.png')});
   const less = card.locator('button.less');
   const lb = await less.boundingBox(), lastNote = await card.locator('.notes > :last-child').boundingBox();
