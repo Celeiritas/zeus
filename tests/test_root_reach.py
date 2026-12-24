@@ -13,7 +13,7 @@ from unittest import mock
 
 from tests.root_support import Phone
 from tests.test_root_runner import CLOSE, RunnerCase
-from zeus_root import logs, reach, runner, state
+from zeus_root import canon, logs, reach, runner, state
 from zeus_root.ctx import CmdResult, iso
 
 CLOSE_SCRIPT = "#!/bin/sh\necho close $ZEUS_ROOT_RUN\necho ZEUS_STAGE=change\nexit 0\n"
@@ -671,12 +671,12 @@ class ArmedTest(ReachCase):
         lines = self.lines(run) + self.lines(urun)
         self.assertEqual([(x["run"], x["outcome"], x.get("reach"), x.get("crashed"), x.get("reason")) for x in lines],
                          [(run, "failed", "undone", True, None),
-                          (urun, "undone", None, None, "root stopped while it ran")])
+                          (urun, "undone", None, None, "root stopped before it was finished")])
         res = logs.read_result(self.ctx, run)
         self.assertEqual((res["state"], res["undo_ran"], res["undo_ok"], res["sentence"]),
-                         ("undone", True, True, CLOSE + " was put back: root stopped while it ran."))
+                         ("undone", True, True, CLOSE + " was put back: root stopped before it was finished."))
         self.assertEqual([(a["kind"], a["sentence"]) for a in self.attention()],
-                         [("put-back", CLOSE + " was put back: root stopped while it ran")])
+                         [("put-back", CLOSE + " was put back: root stopped before it was finished")])
         self.assertFalse(self.reach_file(run).exists())
         self.assertEqual(self.ran().count(urun), 1)
         self.chain_ok()
@@ -1093,6 +1093,55 @@ class TroubleTest(ReachCase):
         self.put_back_lines(run, "no check-in")
         self.assertEqual(self.script_log("u" + run[1:]).count("open u"), 1)
         self.assertEqual(self.kinds(), ["put-back"])
+
+    def test_nothing_at_all_can_be_written_to_the_disk(self):
+        """Not even the note that the undo ran: the result in /run still knows it, so it is not run at every tick."""
+        full = OSError(28, "No space left on device")
+        for armed in (False, True):
+            with self.subTest(armed=armed):
+                self.setUp()
+                _, run = self.closed()
+                if armed:
+                    doc = json.loads(self.reach_file(run).read_bytes())
+                    state.write_file(self.reach_file(run), canon.canonical(dict(doc, armed=True)), 0o600)
+                self.at(600)
+                with mock.patch.object(logs, "_append", side_effect=full), mock.patch.object(reach, "_save", side_effect=full):
+                    for _ in range(4):
+                        with self.assertRaises(OSError):
+                            reach.tick(self.ctx, run)
+                self.assertEqual(self.script_log("u" + run[1:]).count("open u"), 1)
+                self.tick(run)
+                self.assertFalse(self.reach_file(run).exists())
+                self.assertEqual(self.script_log("u" + run[1:]).count("open u"), 1)
+                self.assertEqual(len(self.lines(run) + self.lines("u" + run[1:])), 2)
+
+    def test_a_run_whose_log_cannot_be_opened_never_started(self):
+        """So there is nothing to put back, and the page is told so."""
+        rec = self.close.record()
+        run = self.run_of(rec)
+        os.mkdir(self.ctx.log / ("run-%s.log" % run))
+        self.put(rec)
+        with self.assertRaises(OSError):
+            runner.start(self.ctx)
+        self.assertFalse(self.reach_file(run).exists())
+        res = logs.read_result(self.ctx, run)
+        self.assertEqual((res["state"], res["undo_ran"]), ("stopped", None))
+        self.assertIn("Nothing ran", res["sentence"])
+        self.start()
+        self.assertEqual(self.ran(), [run])                       # the folder in the place of its log; no undo either
+
+    def test_a_failed_change_is_undone_once_when_its_line_cannot_be_written(self):
+        self.scripts(close_media_lan="#!/bin/sh\necho ZEUS_STAGE=change\nexit 1\n")
+        self.close = Phone(self.ctx, action="close-media-lan")
+        rec = self.close.record()
+        run = self.run_of(rec)
+        self.put(rec)
+        with mock.patch.object(logs, "_append", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                runner.start(self.ctx)
+        self.start()
+        self.assertEqual(self.script_log("u" + run[1:]).count("open u"), 1)
+        self.assertFalse(self.reach_file(run).exists())
 
     def test_results_after_a_restart_name_their_action(self):
         for how, word in (("put back", "undone"), ("kept", "done")):

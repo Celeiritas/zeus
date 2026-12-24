@@ -21,7 +21,7 @@ RUNNER = "/usr/bin/python3 -I /usr/local/libexec/zeus-root/zeus-root "
 SANDBOX = {"Type": "oneshot", "NoNewPrivileges": "yes", "PrivateNetwork": "yes", "PrivateTmp": "yes",
            "ProtectHome": "yes", "ProtectSystem": "true",
            "ReadWritePaths": "-/var/lib/zeus-root -/var/log/zeus-root -/run/zeus-root", "UMask": "0022",
-           "KillMode": "control-group", "TimeoutStartSec": "900"}
+           "KillMode": "control-group", "KillSignal": "SIGKILL", "TimeoutStartSec": "900"}
 WAITING_PAIRS = 3              # the put-backs one start is given time for (root/README.md: what Z5 must check)
 
 

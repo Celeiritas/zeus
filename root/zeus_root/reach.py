@@ -18,8 +18,9 @@ it moves to reach/done/ once its lines are written.
 
 The reach file is on disk before the script starts (`armed`, Z3): a script that can cut the phone off may be cut off
 itself (a crash, a power cut) after it changed the network and before root noted anything. Only the start that holds
-lib/lock runs scripts, so whoever holds the lock and finds an armed file knows that its start died: the change may be
-half done, no check-in can keep it, and it is put back at once ("root stopped while it ran"), also while a game runs:
+lib/lock runs scripts, so whoever holds the lock and finds an armed file knows that its start ended before the
+run was finished, and the script with it (the units kill what is left with SIGKILL): the change may be half done, no
+check-in can keep it, and it is put back at once ("root stopped before it was finished"), also while a game runs:
 the phone may be cut off and cannot rescue it, so waiting helps nobody (design §16.7).
 
 A deadline is kept on two clocks: the wall clock, and the seconds since this boot, which nobody sets. Whichever passes
@@ -47,7 +48,7 @@ DOC_SCHEMA = {"run": str, "action": str, "undo": str, "node_id": str, "login": s
               "boot_deadline": (int, float, type(None)), "n": int, "undone": (dict, type(None))}
 UNDONE_SCHEMA = {"ran": bool, "ok": bool, "reason": str, "out": (dict, type(None))}
 FINALS = ("kept", "superseded")
-CRASHED = "root stopped while it ran"
+CRASHED = "root stopped before it was finished"
 
 
 def _folder(ctx):
@@ -360,12 +361,18 @@ def put_back(ctx, path, doc, loaded, reason):
     never says undone while the result says failed), and the undo's own line with the reason. Result `undone` (or
     `failed` when the undo failed). One attention line: `put-back`, or `undo-failed` when it failed. What the undo did
     is noted in the reach file before any line is written, so a start that dies or cannot write (a full disk) finishes
-    the writing later and does not run the undo again; only when even that note fails does the undo run once more."""
+    the writing later and does not run the undo again. When even that note fails, the result in /run still knows it, so the
+    undo runs once more only after a restart."""
     from . import runner
     run = doc["run"]
     urun = runner.undo_run_id(run)
     title = _title(loaded, doc["action"])
     undo = loaded.actions.get(doc["undo"])
+    if doc["undone"] is None:
+        with contextlib.suppress(state.Broken, OSError):
+            res = logs.read_result(ctx, run)
+            if res is not None and res["undo_ran"]:
+                doc = dict(doc, undone={"ran": True, "ok": bool(res["undo_ok"]), "reason": reason, "out": None})
     written = doc["undone"] is not None
     if not written:
         out, ran = None, False
