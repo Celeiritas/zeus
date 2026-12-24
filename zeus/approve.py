@@ -291,7 +291,7 @@ def resolve(cfg, name):
 
 def deploy(store, cfg, name, who, now=None, out=None, confirm=None):
     """zeus deploy <repo>: a request for the current main, then the approval of that record, in one go. A request
-    already waiting for the same commit is the one approved."""
+    already waiting for the same commit is the one approved; a commit that is already installed asks for nothing."""
     out = out or (lambda s: None)
     key = resolve(cfg, name)
     if key is None:
@@ -304,6 +304,8 @@ def deploy(store, cfg, name, who, now=None, out=None, confirm=None):
         waiting = [r for r in store.pending(queue.WAITING) if r["repo"] == key and r["sha"] == rec["sha"]]
         if waiting:
             rec = waiting[0]
+    if rec.get("reason") == queue.INSTALLED:
+        out("To install it once more: zeus request %s --again, then zeus approve <id>." % key)
     if rec["state"] not in (queue.PENDING, HELD):
         return 1
     return approve(store, cfg, rec["id"], rec["sha"], who.user, who.ip, now=now, via=who.via, out=out, confirm=confirm)

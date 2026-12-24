@@ -4,6 +4,7 @@
 Zeus asks only for real decisions. The hold, "one yes for one exact commit" and the allowlist are as they were.
 - **No yes for what is already installed.** A request for the commit Zeus deployed last, while the program's health address answers with that version, is recorded as `refused` with the reason `already installed`: no card, no "needs you" on Home. In any doubt he still asks: the same version from another commit, a program that does not answer or runs another version, a repository without a `health.http` address.
 - **Install 4.36.0 again.** `zeus request <repo> --again`, and a button under Deployed now, ask for the commit Zeus deployed last once more. It waits for a yes like any other request, and never replaces one that waits already.
+- **`zeus deploy <repo>` over ssh** no longer installs the same commit once more: it says that it is already installed, names `zeus request <repo> --again`, and exits 1.
 - **One heading, Needs your yes,** for questions and installs, with one empty sentence, "Nothing needs your yes.", also on Home. Before, the page could say "Nothing is waiting for you" right above a deploy that waited.
 - **Repeat requests** (already installed, already waiting) are folded at the end of History and no longer count as failed.
 - **A running deploy says which version would come back** if it fails after the install, or that there is none.
