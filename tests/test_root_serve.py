@@ -21,7 +21,7 @@ def _doc():
 
 
 def _cfg(doc):
-    return Config(rp_id=doc["rp_id"], origin=doc["origin"], keyport=doc["keyport"], gateport=doc["gateport"],
+    return Config(rp_id=doc["rp_id"], origin=doc["origin"], keyport=doc["keyport"],
                   page_dir=doc["page_dir"], games=tuple(doc["games"]), reach_game_max_s=doc["reach_game_max_s"])
 
 
@@ -64,6 +64,8 @@ class MappingTest(unittest.TestCase):
             "site not an object": lambda s: s["Web"].update({self.hostport: []}),
             "page from elsewhere": lambda s: s["Web"][self.hostport]["Handlers"]["/"].update(Path="/srv/other/page"),
             "page proxied": lambda s: s["Web"][self.hostport]["Handlers"].update({"/": {"Proxy": "http://127.0.0.1:9"}}),
+            "api on a port": lambda s: s["Web"][self.hostport]["Handlers"]["/api"].update(Proxy="http://127.0.0.1:841"),
+            "api on another file": lambda s: s["Web"][self.hostport]["Handlers"]["/api"].update(Proxy="unix:/tmp/gate.sock"),
             "api elsewhere": lambda s: s["Web"][self.hostport]["Handlers"]["/api"].update(Proxy="http://127.0.0.1:9"),
             "extra handler": lambda s: s["Web"][self.hostport]["Handlers"].update({"/x": {"Text": "hi"}}),
             "no handlers": lambda s: s["Web"][self.hostport].pop("Handlers"),

@@ -117,17 +117,16 @@ class ConfigFileTest(ConfigCase):
     def test_config_loads(self):
         root_support.install_config(self.ctx)
         cfg = config.load_config(self.ctx)
-        self.assertEqual((cfg.rp_id, cfg.origin, cfg.keyport, cfg.gateport, cfg.reach_game_max_s),
-                         ("h.example", "https://h.example:4443", 4443, 841, 900))
+        self.assertEqual((cfg.rp_id, cfg.origin, cfg.keyport, cfg.reach_game_max_s),
+                         ("h.example", "https://h.example:4443", 4443, 900))
         root_support.install_config(self.ctx, lambda d: d.pop("reach_game_max_s"))
         self.assertEqual(config.load_config(self.ctx).reach_game_max_s, 900)
 
     def test_config_refuses(self):
         bad = [dict(origin="https://h.example:4444"), dict(origin="https://other.example:4443"),
-               dict(keyport=443, origin="https://h.example:443"), dict(gateport=2000), dict(gateport=4443),
+               dict(keyport=443, origin="https://h.example:443"), dict(gateport=841),
                dict(keyport=8443, origin="https://h.example:8443"), dict(keyport=10000, origin="https://h.example:10000"),
-               dict(keyport=1024, origin="https://h.example:1024"), dict(keyport=900, gateport=841,
-                                                                         origin="https://h.example:900"),
+               dict(keyport=1024, origin="https://h.example:1024"), dict(keyport=900, origin="https://h.example:900"),
                dict(keyport=65536, origin="https://h.example:65536"),
                dict(rp_id="H.example"), dict(page_dir="relative/page"), dict(page_dir="/usr/../tmp"),
                dict(games=["a/b"]), dict(games="steam"), dict(reach_game_max_s=-1), dict(reach_game_max_s=7200),

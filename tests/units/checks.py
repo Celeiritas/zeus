@@ -14,7 +14,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent.parent
 UNITS = REPO / "root" / "units"
-PORT, PHONE, OTHER = 841, "192.0.2.9", "192.0.2.20"
+GATE, PHONE, OTHER = "/run/zeus-root/gate.sock", "192.0.2.9", "192.0.2.20"
 LIBEXEC, GATE_DIR = "/usr/local/libexec/zeus-root", "/usr/local/libexec/zeus-root-gate"
 sys.path[:0] = [str(REPO), str(REPO / "root")]
 
@@ -41,7 +41,7 @@ def prepare(root):
         os.chmod(d / name, 0o755)
     units = root / "etc/systemd/system"
     for p in UNITS.iterdir():
-        text = p.read_text().replace("{{GATEPORT}}", str(PORT))
+        text = p.read_text()
         if p.name == "zeus-root-gate.sysusers.conf":
             (root / "etc/sysusers.d/zeus-root-gate.conf").write_text(text)
         elif p.name == "zeus-root.tmpfiles.conf":
@@ -83,7 +83,7 @@ def install():
     ctx = Ctx.system()
     actions = Path(LIBEXEC) / "actions"
     actions.mkdir()
-    cfg = rs.install_config(ctx, lambda d: d.update(gateport=PORT))
+    cfg = rs.install_config(ctx)
     doc = json.loads((rs.FIXTURES / "actions.json").read_text())
     import hashlib
     for e in doc["actions"]:
@@ -103,12 +103,19 @@ def install():
     return ctx, {a: rs.Phone(ctx, action=a) for a in ("restart-bluetooth", "close-media-lan")}
 
 
+def connect(timeout=20):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    s.connect(GATE)
+    return s
+
+
 def call(name, body, ip=PHONE):
     data = json.dumps(body).encode()
     head = ["POST /%s HTTP/1.1" % name, "Origin: https://h.example:4443", "Content-Type: application/json",
             "Content-Length: %d" % len(data), "X-Forwarded-For: " + ip, "Tailscale-User-Login: owner@example.com"]
     from tests.root_support import read_answer
-    with socket.create_connection(("127.0.0.1", PORT), timeout=20) as s:
+    with connect() as s:
         s.sendall("\r\n".join(head).encode() + b"\r\n\r\n" + data)
         status, _, out = read_answer(s)
     return status, json.loads(out) if out else None
@@ -198,13 +205,25 @@ def sleeping(c):
 
 def user(c):
     """the normal user"""
-    code = "import socket;s=socket.create_connection(('127.0.0.1',%d));print(s.recv(99).split()[1].decode())" % PORT
-    c.that("is refused by the gate", as_user("python3", "-I", "-c", code).stdout.strip() == "403")
-    code = "import socket;socket.create_server(('127.0.0.1',%d))"
+    st = os.lstat(GATE)
+    c.that("the gate's socket is root's alone", stat.S_ISSOCK(st.st_mode) and
+           (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) == (0, 0, 0o600), oct(st.st_mode))
+    code = "import socket,sys;s=socket.socket(socket.AF_UNIX);s.%s(sys.argv[1]);print(s.recv(99).split()[1].decode())"
+    r = as_user("python3", "-I", "-c", code % "connect", GATE)
+    c.that("cannot connect to it", "Permission denied" in r.stderr, r)
+    c.that("cannot rename or remove it", as_user("mv", GATE, GATE + "x").returncode and as_user("rm", "-f", GATE).returncode)
+    c.that("cannot rename its folder", as_user("mv", "/run/zeus-root", "/run/x").returncode)
+    os.chmod(GATE, 0o666)
+    r = as_user("python3", "-I", "-c", code % "connect", GATE)
+    c.that("is refused by the gate even if the file were open to all", r.stdout.strip() == "403", r)
+    os.chmod(GATE, 0o600)
     sh("systemctl", "stop", "zeus-root-gate.socket", "zeus-root-gate.service")
-    r = as_user("python3", "-I", "-c", code % PORT)
-    c.that("cannot take the port while the gate's socket is stopped", "Permission denied" in r.stderr, r)
+    c.that("cannot take its place while the gate's socket is stopped",
+           "Permission denied" in as_user("python3", "-I", "-c", code % "connect", GATE).stderr and
+           "Error" in as_user("python3", "-I", "-c", code % "bind", GATE).stderr and
+           as_user("rm", "-f", GATE).returncode)
     sh("systemctl", "start", "zeus-root-gate.socket")
+    c.that("and it is root's alone again", stat.S_IMODE(os.lstat(GATE).st_mode) == 0o600 and tried("history"))
     for path in ("/etc/zeus-root/keys.json", "/etc/zeus-root/owners.json", "/run/zeus-root/inbox", "/run/zeus-root/work",
                  "/run/zeus-root/enrol", "/run/zeus-root/quarantine", "/var/lib/zeus-root", "/var/lib/zeus-root-gate"):
         r = as_user("sh", "-c", "ls %s/ || cat %s" % (path, path))
@@ -273,7 +292,7 @@ def probe():
     denied("write a file over 1 MB", big)
     denied("change the mode of its inbox", lambda: os.chmod("/run/zeus-root/inbox", 0o755))
     Path("/var/lib/zeus-root-gate/big").unlink(missing_ok=True)
-    got["sees every process and connection"] = Path("/proc/1/cmdline").exists() and "0349" in Path("/proc/net/tcp").read_text()
+    got["sees every process and the addresses"] = Path("/proc/1/cmdline").exists() and "127.0.0.1" in Path("/proc/net/fib_trie").read_text()
     got["can ask tailscale"] = sh("/usr/bin/tailscale", "ip").stdout == "192.0.2.1\n"
     got["end"] = True
     p = Path("/var/lib/zeus-root-gate/probe.json")
@@ -382,7 +401,7 @@ def broken(c):
     os.rename(GATE_DIR, GATE_DIR + ".away")
     for _ in range(3):
         try:
-            with socket.create_connection(("127.0.0.1", PORT), timeout=1) as s:
+            with connect(1) as s:
                 s.recv(1)
         except OSError:
             pass

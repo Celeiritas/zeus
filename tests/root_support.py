@@ -4,7 +4,9 @@ zeus-root is not part of the `zeus` package and never imports it; the tests reac
 """
 import contextlib
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from datetime import timezone
 from pathlib import Path
@@ -186,7 +188,7 @@ def serve_status(cfg, **over):
     hostport = "%s:%d" % (cfg["rp_id"], cfg["keyport"])
     doc = {"TCP": {str(cfg["keyport"]): {"HTTPS": True}},
            "Web": {hostport: {"Handlers": {"/": {"Path": cfg["page_dir"]},
-                                           "/api": {"Proxy": "http://127.0.0.1:%d" % cfg["gateport"]}}}}}
+                                           "/api": {"Proxy": "unix:/run/zeus-root/gate.sock"}}}}}
     doc.update(over)
     return doc
 
@@ -301,14 +303,10 @@ def whois(node_id="nTEST1CNTRL", name="phone", login="owner@example.com", **node
 
 
 def tailnet(ctx, devices=None):
-    """Make ctx answer the gate's questions: the server's own addresses (kernel and Tailscale), and who each device is.
-    ctx.proc/net/tcp and tcp6 are the real ones, so the check of the other end works on real connections."""
+    """Make ctx answer the gate's questions: the server's own addresses (kernel and Tailscale), and who each device is."""
     from zeus_root.ctx import CmdResult
     net = ctx.proc / "net"
     net.mkdir(exist_ok=True)
-    for name in ("tcp", "tcp6"):
-        if not os.path.lexists(net / name):
-            os.symlink("/proc/net/" + name, net / name)
     (net / "fib_trie").write_text(FIB_TRIE)
     (net / "if_inet6").write_text("20010db8000000000000000000000001 02 40 00 80     eth0\n")
     ctx.cmd.answers[("/usr/bin/tailscale", "ip")] = CmdResult(0, SERVER_IP + "\n2001:db8:5::1\n", "")
@@ -329,19 +327,28 @@ class GateServer:
         self.said = []
         self.store = Store(folder, ctx.now, self.said.append)
         self.gate = Gate(ctx, self.store, say=self.said.append, **gate)
-        self.listener = socket.create_server(("127.0.0.1", 0))
-        self.port = self.listener.getsockname()[1]
+        self.path = os.path.join(tempfile.mkdtemp(prefix="gate."), "gate.sock")
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(self.path)
+        self.listener.listen(64)
         self.thread = threading.Thread(target=self.gate.serve, args=(self.listener,), daemon=True)
         self.thread.start()
 
     def close(self):
-        import socket
         if self.thread.is_alive():
             self.gate.idle_s = 0
             with contextlib.suppress(OSError):         # wakes its poll, which would wait up to 5 s
-                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+                self.connect(1).close()
             self.thread.join(10)
         self.listener.close()
+        shutil.rmtree(os.path.dirname(self.path), ignore_errors=True)
+
+    def connect(self, timeout=5):
+        import socket
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(timeout)
+        s.connect(self.path)
+        return s
 
     def headers(self, body=b"", **over):
         """The headers of a good request; a value of None leaves one out, a list sends it several times."""
@@ -356,8 +363,7 @@ class GateServer:
 
     def raw(self, data, timeout=10):
         """Send bytes, read to the end. (status, headers as a list of pairs, body bytes); status None: no answer."""
-        import socket
-        with socket.create_connection(("127.0.0.1", self.port), timeout=timeout) as s:
+        with self.connect(timeout) as s:
             try:
                 s.sendall(data)
             except OSError:

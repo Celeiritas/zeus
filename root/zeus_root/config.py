@@ -62,13 +62,12 @@ class Config:
     rp_id: str
     origin: str
     keyport: int
-    gateport: int
     page_dir: str
     games: tuple
     reach_game_max_s: int = 900
 
 
-CONFIG_SCHEMA = {"rp_id": str, "origin": str, "keyport": int, "gateport": int, "page_dir": str, "games": list,
+CONFIG_SCHEMA = {"rp_id": str, "origin": str, "keyport": int, "page_dir": str, "games": list,
                  "reach_game_max_s": int}
 
 
@@ -86,14 +85,12 @@ def load_config(ctx):
         canon.require(obj, CONFIG_SCHEMA)
     except canon.Malformed as e:
         raise ConfigInvalid("config.json: " + str(e)) from None
-    rp_id, keyport, gateport = obj["rp_id"], obj["keyport"], obj["gateport"]
+    rp_id, keyport = obj["rp_id"], obj["keyport"]
     if not HOST_RE.fullmatch(rp_id):
         raise ConfigInvalid("config.json: rp_id is not a lowercase host name")
     if not 1025 <= keyport <= 65535 or keyport in FUNNEL_PORTS:
         raise ConfigInvalid("config.json: keyport is 1025..65535 and not 8443 or 10000 (Funnel could put the key page "
                             "on the internet; and every Serve path on 443 is one origin)")
-    if not 0 < gateport < 1024 or gateport == keyport:
-        raise ConfigInvalid("config.json: gateport is below 1024 (only systemd can bind it)")
     if obj["origin"] != "https://%s:%d" % (rp_id, keyport):
         raise ConfigInvalid("config.json: origin must be exactly https://<rp_id>:<keyport>")
     page = PurePosixPath(obj["page_dir"])
@@ -103,7 +100,7 @@ def load_config(ctx):
         raise ConfigInvalid("config.json: games are process names")
     if not 0 <= obj["reach_game_max_s"] <= 3600:
         raise ConfigInvalid("config.json: reach_game_max_s is 0..3600")
-    return Config(rp_id=rp_id, origin=obj["origin"], keyport=keyport, gateport=gateport, page_dir=obj["page_dir"],
+    return Config(rp_id=rp_id, origin=obj["origin"], keyport=keyport, page_dir=obj["page_dir"],
                   games=tuple(obj["games"]), reach_game_max_s=obj["reach_game_max_s"])
 
 

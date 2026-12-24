@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple, Optional
 
 GATE_ACCOUNT = "zeus-root-gate"
+GATE_SOCKET = "/run/zeus-root/gate.sock"   # systemd listens on it for the gate; root alone can open it
 COMMAND_PATH = "/usr/sbin:/usr/bin"
 LOCALTIME = "/etc/localtime"
 FAIL_PAUSE_S = 10                      # a `run` that failed waits this long before it exits (cli.py)

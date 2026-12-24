@@ -3,11 +3,11 @@
 ## 0.9.0 – 2026-12-24
 The gate and the units of root actions (Z3, zeus-root 0.2.0). Still nothing is installed and nothing runs on a server; Zeus itself is unchanged.
 - **The gate** (`root/zeus_root_gate/`): passes messages between the key page and root's inbox. Every request meets the rules of design §16.4 step 5 in their order: the other end is root's, POST and size, the key page's exact origin, the body, the device and the login, the owner, the limits. Then one of six calls (contract §8c). It hands root whole records only, keeps key refs and never a key id, loads neither `cryptography` nor `zeus`, and ends after two idle minutes.
-- **The units** (`root/units/`): the gate's socket and service, the path that starts the runner, the runner, the reach timer and its service, the boot service, the account and the folders. The gate may write to three folders and has no network but this machine.
+- **The units** (`root/units/`): the gate's socket (a file only root can open) and service, the path that starts the runner, the runner, the reach timer and its service, the boot service, the account and the folders. The gate may write to three folders and has no network.
 - **The wait is on disk before the script starts.** A script that can cut the phone off can cut root off too. A start that dies in the middle is put back by the next start, tick or boot. Deadlines, and the delay for a game, also count on the seconds since this boot, so a clock that is set back never makes a put-back late.
 - **After a restart the phone can still check in:** the boot writes the result of a wait that goes on again.
 - **A runner that fails every time** waits 10 s before it ends, because its path unit has no start limit.
-- **Open, for the owner (design §16.9):** a program of the normal user can look like Tailscale Serve to the gate. It can start nothing and fake no check-in, but it can read key ids and keep root changes paused. To be settled before an install.
+- **A socket file, not a port.** Tailscale opens connections to ports for any local program that asks, and those look like Serve's. So the gate listens on `/run/zeus-root/gate.sock`, which only root can open, and `config.json` loses `gateport` (design §16.9; `tests/units/tailscale.sh` tries it against a real tailscaled).
 - **Fixes from the two hostile reviews** (same version, before merge):
   - **Nothing the gate does holds a put-back up.** Its inbox folders are root's now, and a put-back does not look at them.
   - **A full disk does not hold one up either.** The undo runs without its log, once, and the page is told at once.

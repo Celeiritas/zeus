@@ -1,6 +1,7 @@
 # zeus-root-gate.service: the gate (docs/design.md §16.4 step 5), started by its socket, gone after two idle minutes.
-# It talks to the web, so it may do nothing: an account without rights, no network but this machine, and three folders
-# it can write to (and a private /tmp). What must stay reachable: /proc with every process and /proc/net (who connects, whether a game runs)
+# It talks to the web, so it may do nothing: an account without rights, no network at all, and three folders it can write
+# to (and a private /tmp). What must stay reachable: /proc with every process (whether a game runs), /proc/net (the
+# server's own addresses)
 # and tailscaled's socket. So no ProtectProc=, ProcSubset=, PrivateUsers= or PrivateNetwork= here.
 [Unit]
 Description=Zeus root gate: passes the key page's requests to root's inbox
@@ -29,7 +30,6 @@ ReadOnlyPaths=/run
 StateDirectory=zeus-root-gate
 StateDirectoryMode=0700
 ReadWritePaths=/run/zeus-root/inbox /run/zeus-root/enrol
-IPAddressAllow=localhost
 IPAddressDeny=any
 RestrictAddressFamilies=AF_UNIX
 ProtectKernelTunables=yes

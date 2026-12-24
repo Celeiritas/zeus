@@ -13,6 +13,7 @@ import threading
 import time
 
 from zeus_root import config
+from zeus_root.ctx import GATE_SOCKET
 
 from . import wire
 from .calls import Calls, parse
@@ -130,7 +131,7 @@ class Gate:
             return self.idle_s if self._busy else self._quiet_since + self.idle_s - time.monotonic()
 
     def accept(self, conn):
-        if peer_uid(self.ctx, conn) != self.ctx.root_uid:                   # 5a, before anything is read
+        if peer_uid(conn) != self.ctx.root_uid:                   # 5a, before anything is read
             return self._turn_away(conn, "peer")
         if not self._places.acquire(blocking=False):
             return self._turn_away(conn, "slots")
@@ -165,14 +166,15 @@ class Gate:
             self.say("refused since the start: " + ", ".join("%s %d" % x for x in sorted(self.refused.items())))
 
 
-def inherited_socket(environ):
-    """The one listening socket systemd passes (LISTEN_PID, LISTEN_FDS, descriptor 3), on 127.0.0.1 only."""
+def inherited_socket(environ, path=GATE_SOCKET):
+    """The one listening socket systemd passes (LISTEN_PID, LISTEN_FDS, descriptor 3): the socket file only root can open,
+    and nothing else, so a unit that was changed to listen on a port does not start the gate."""
     import socket
     if environ.get("LISTEN_PID") != str(os.getpid()) or environ.get("LISTEN_FDS") != "1":
         raise RuntimeError("no socket from systemd: the gate is started by zeus-root-gate.socket")
     listener = socket.socket(fileno=3)
     os.set_inheritable(3, False)
-    if listener.family != socket.AF_INET or listener.getsockname()[0] != "127.0.0.1" \
+    if listener.family != socket.AF_UNIX or listener.type != socket.SOCK_STREAM or listener.getsockname() != path \
             or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
-        raise RuntimeError("the socket from systemd does not listen on 127.0.0.1")
+        raise RuntimeError("the socket from systemd is not " + path)
     return listener

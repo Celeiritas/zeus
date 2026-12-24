@@ -52,8 +52,11 @@ class UnitTest(unittest.TestCase):
 
     def test_the_socket(self):
         u = read("zeus-root-gate.socket")
-        self.assertEqual(u["Socket"], {"ListenStream": "127.0.0.1:{{GATEPORT}}", "Accept": "no", "TriggerLimitIntervalSec": "0",
-                                       "IPAddressAllow": "localhost", "IPAddressDeny": "any"})
+        self.assertEqual(u["Socket"], {"ListenStream": ctx.GATE_SOCKET, "SocketUser": "root", "SocketGroup": "root",
+                                       "SocketMode": "0600", "DirectoryMode": "0755", "Accept": "no",
+                                       "TriggerLimitIntervalSec": "0"})
+        self.assertEqual(self.folders()[os.path.dirname(ctx.GATE_SOCKET)], (0o755, "root", "root"))
+        self.assertNotIn(":", ctx.GATE_SOCKET)       # tailscaled dials "unix" with an "address:port" as its path
         self.assertEqual(u["Install"], {"WantedBy": "sockets.target"})
 
     def test_the_gate(self):
@@ -64,7 +67,7 @@ class UnitTest(unittest.TestCase):
             "CapabilityBoundingSet": "", "AmbientCapabilities": "", "ProtectSystem": "strict", "ProtectHome": "yes",
             "PrivateTmp": "yes", "PrivateDevices": "yes", "InaccessiblePaths": "/dev/shm", "ReadOnlyPaths": "/run",
             "StateDirectory": ctx.GATE_ACCOUNT, "StateDirectoryMode": "0700",
-            "ReadWritePaths": "/run/zeus-root/inbox /run/zeus-root/enrol", "IPAddressAllow": "localhost",
+            "ReadWritePaths": "/run/zeus-root/inbox /run/zeus-root/enrol",
             "IPAddressDeny": "any", "RestrictAddressFamilies": "AF_UNIX", "ProtectKernelTunables": "yes",
             "ProtectKernelModules": "yes", "ProtectKernelLogs": "yes", "ProtectControlGroups": "yes",
             "ProtectClock": "yes", "ProtectHostname": "yes", "RestrictNamespaces": "yes", "RestrictRealtime": "yes",
@@ -175,7 +178,7 @@ class ToolsTest(unittest.TestCase):
             names = []
             for p in UNITS.iterdir():
                 if p.suffix != ".conf":
-                    (Path(tmp) / p.name).write_text(p.read_text().replace("{{GATEPORT}}", "841"))
+                    (Path(tmp) / p.name).write_text(p.read_text())
                     names.append(p.name.replace("@.", "@r%s." % ("0" * 20)))
             r = subprocess.run([tool, "verify", "--man=no", *names], capture_output=True, text=True, cwd=tmp,
                                env=dict(os.environ, SYSTEMD_UNIT_PATH=tmp + ":"))

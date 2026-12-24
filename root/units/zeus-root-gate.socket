@@ -1,18 +1,20 @@
-# zeus-root-gate.socket: systemd listens for the gate (docs/design.md §16.3). The installer (Z5) replaces {{GATEPORT}}
-# with config.json's gateport. It is below 1024, so no program of a normal user can bind it, also not while this unit
-# is stopped, and answer "Done" for a run that never happened. Idle, this costs nothing: the gate is not running.
+# zeus-root-gate.socket: systemd listens for the gate on a file that only root can open (docs/design.md §16.3). Tailscale
+# Serve is root and passes the key page's requests to it. Not a port: tailscaled opens connections to ports for any local
+# program that asks, so the gate could not tell such a program from Serve. The folder is root's (zeus-root.tmpfiles.conf),
+# so nobody else can put another socket in its place, also not while this unit is stopped. Idle, this costs nothing.
 [Unit]
-Description=Zeus root gate: the key page's port on this machine
+Description=Zeus root gate: the key page's way in on this machine
 
 [Socket]
-ListenStream=127.0.0.1:{{GATEPORT}}
+ListenStream=/run/zeus-root/gate.sock
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0755
 Accept=no
 # systemd closes a socket for good when its service starts 20 times in 2 s. A gate that cannot start (half an upgrade)
-# would get there with one waiting connection, and any local user can make one.
+# would get there with one waiting connection.
 TriggerLimitIntervalSec=0
-# The gate's own IP rules do not cover a socket that systemd opened, so they stand here as well.
-IPAddressAllow=localhost
-IPAddressDeny=any
 
 [Install]
 WantedBy=sockets.target

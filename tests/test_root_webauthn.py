@@ -31,7 +31,7 @@ def _fixture(name):
 def _cfg(**over):
     doc = _fixture("config.json")
     doc.update(over)
-    return Config(rp_id=doc["rp_id"], origin=doc["origin"], keyport=doc["keyport"], gateport=doc["gateport"],
+    return Config(rp_id=doc["rp_id"], origin=doc["origin"], keyport=doc["keyport"],
                   page_dir=doc["page_dir"], games=tuple(doc["games"]), reach_game_max_s=doc["reach_game_max_s"])
 
 

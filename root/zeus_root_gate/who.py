@@ -1,10 +1,9 @@
 """Who is asking: the process at the other end (design §16.4 step 5a), and the device and login (5f).
 
-**What 5a can and cannot tell.** The other end must be a root process, because Tailscale Serve is one. A program of the
-normal user that connects by itself is refused. But tailscaled also opens connections for local programs (`tailscale
-nc`, the LocalAPI's `dial`), and those are root's too: such a program can then write any header, the phone's address
-included (tested with tailscaled 1.96.4; since 1.98 only a host name whose DNS answer changes can still do it). No
-check in this file can tell the two apart. What that program gets is in root/README.md, "What stays open".
+**5a has two layers.** The gate's socket is a file that only root can open (its unit), and the gate asks the kernel who
+connected. Tailscale Serve is root and may; a program of the normal user may not. Nor can it ask tailscaled to do it:
+tailscaled opens connections for local programs by address and port only, never to a socket file, and only root can point
+Serve at one (tested with 1.96.4 and 1.104.0, tests/units/tailscale.sh; a port on 127.0.0.1 did not pass that test).
 """
 import ipaddress
 import re
@@ -21,7 +20,6 @@ from .refusal import Refused
 
 COMMAND_S = 5                  # one question to tailscaled
 OWN_KEEP_S = 60                # how long the server's own addresses are remembered
-_ESTABLISHED = 1
 _NAME = re.compile(r"[A-Za-z0-9-]{1,63}")   # one part of a DNS name
 
 
@@ -37,46 +35,13 @@ class Caller(NamedTuple):
 
 # --- 5a: the process at the other end ------------------------------------------------------------------------------
 
-def _hex4(ip):
-    return "%08X" % struct.unpack("=I", socket.inet_aton(ip))[0]
-
-
-def _hex6(ip):                 # the same address as an IPv6 socket shows it (::ffff:a.b.c.d)
-    return "0000000000000000%08X%s" % (struct.unpack("=I", b"\0\0\xff\xff")[0], _hex4(ip))
-
-
-def peer_uid(ctx, conn):
-    """The account of the process that holds the other end of a loopback connection, or None when that cannot be said.
-
-    Only a socket that is established and still held by a process counts (state 01, an inode): the kernel shows uid 0
-    for one whose process closed it, so without this anybody could send a request, close, and pass for root. After the
-    look our own end must still be established: then the row was our caller's, and not that of a later connection that
-    took over the same port."""
+def peer_uid(conn):
+    """The account that connected, as the kernel noted it at that moment (SO_PEERCRED): nothing the other end does later
+    changes it. None when it cannot be read."""
     try:
-        (peer, pport), (ours, oport) = conn.getpeername(), conn.getsockname()
-    except (OSError, ValueError):
+        return struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+    except (OSError, struct.error):
         return None
-    uid = None
-    for name, to_hex in (("tcp", _hex4), ("tcp6", _hex6)):
-        want = [("%s:%04X" % (to_hex(peer), pport)).encode(), ("%s:%04X" % (to_hex(ours), oport)).encode()]
-        try:
-            with open(ctx.proc / "net" / name, "rb") as f:
-                for line in f:
-                    row = line.split()
-                    if len(row) > 9 and row[1:3] == want:
-                        if row[3] == b"01" and row[9] != b"0":
-                            uid = int(row[7])
-                        break
-        except (OSError, ValueError):
-            continue
-        if uid is not None:
-            break
-    try:
-        if conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 1)[0] != _ESTABLISHED:
-            return None
-    except (OSError, IndexError):
-        return None
-    return uid
 
 
 # --- 5f: the device and the login ----------------------------------------------------------------------------------

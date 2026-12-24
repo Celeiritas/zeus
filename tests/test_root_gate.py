@@ -1,6 +1,6 @@
 """zeus-root-gate: every rule for a request, in its order (design §16.4 step 5, contract §8c), on a real socket.
 
-The real server runs in a thread; the client writes requests as Tailscale Serve does. Linux only (/proc/net/tcp,
+The real server runs in a thread; the client writes requests as Tailscale Serve does. Linux only (SO_PEERCRED,
 O_TMPFILE, flock).
 """
 import json
@@ -85,90 +85,49 @@ class GateCase(unittest.TestCase):
 
 
 class PeerTest(GateCase):
-    """5a: the other end of the connection belongs to root (here: to the account that plays root)."""
+    """5a: whoever connected is root (here: the account that plays root). The first layer, a socket file only root can
+    open, is the unit's: tests/units/run.sh and tests/units/tailscale.sh show it for real."""
 
     def test_the_wrong_account_is_refused_before_anything_is_read(self):
         self.ctx.root_uid = os.getuid() + 1
         self.refused("peer", self.gate.call("history"))
         self.assertEqual(self.gate.request("/nothing", method="GET")[0], 403)       # 5a comes before 5b
-        with socket.create_connection(("127.0.0.1", self.gate.port), timeout=5) as s:
+        with self.gate.connect() as s:
             self.assertEqual(read_answer(s)[0], 403)                                # and before the first byte
 
     def test_a_real_program_of_another_account(self):
-        """A process of another account connects by itself. (Needs root to make one; elsewhere the test above.)"""
+        """The second layer alone: the file is opened up to everybody, and the gate still refuses."""
         if os.geteuid() != 0:
             self.skipTest("needs root to become another account")
-        code = ("import socket,sys; s=socket.create_connection(('127.0.0.1',%d),5); s.settimeout(5)\n"
-                "print(s.recv(4096).decode().splitlines()[0])" % self.gate.port)
-        out = subprocess.run([sys.executable, "-I", "-c", code], user=65534, group=65534, extra_groups=[],
-                             capture_output=True, text=True, cwd="/")
+        os.chmod(os.path.dirname(self.gate.path), 0o755)
+        code = ("import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(%r)\n"
+                "print(s.recv(4096).decode().splitlines()[0])" % self.gate.path)
+
+        def nobody():
+            return subprocess.run([sys.executable, "-I", "-c", code], user=65534, group=65534, extra_groups=[],
+                                  capture_output=True, text=True, cwd="/")
+        os.chmod(self.gate.path, 0o600)
+        self.assertIn("Permission denied", nobody().stderr)
+        os.chmod(self.gate.path, 0o666)
+        out = nobody()
         self.assertEqual(out.stdout.strip(), "HTTP/1.1 403 Forbidden", out.stderr)
 
-    def closed_first(self, how):
-        """A connection whose client is gone by the time the gate looks."""
-        with socket.create_server(("127.0.0.1", 0)) as listener:
-            c = socket.create_connection(listener.getsockname())
-            c.sendall(b"POST /history HTTP/1.1\r\n\r\n")
+    def test_the_account_is_the_one_that_connected(self):
+        """Also after the other end closed: the kernel keeps what it noted."""
+        a, b = socket.socketpair()
+        self.addCleanup(b.close)
+        self.assertEqual(who.peer_uid(b), os.getuid())
+        a.close()
+        self.assertEqual(who.peer_uid(b), os.getuid())
+
+    def test_a_socket_without_an_account_is_nobody(self):
+        """A TCP connection has none: the kernel answers -1 for it, which is never root."""
+        with socket.create_server(("127.0.0.1", 0)) as listener, \
+                socket.create_connection(listener.getsockname()) as c:
             conn, _ = listener.accept()
-            self.addCleanup(conn.close)
-            self.assertEqual(who.peer_uid(self.ctx, conn), os.getuid())
-            how(c)
-            time.sleep(0.05)
-            return who.peer_uid(self.ctx, conn)
-
-    def test_a_client_that_closed_is_nobody(self):
-        """The kernel shows uid 0 for a socket no process holds any more: send, close, and pass for root."""
-        self.assertIsNone(self.closed_first(lambda c: c.close()))
-
-    def test_a_client_that_shut_down_or_reset_is_nobody(self):
-        self.assertIsNone(self.closed_first(lambda c: c.shutdown(socket.SHUT_WR)))
-
-        def reset(c):
-            c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
-            c.close()
-        self.assertIsNone(self.closed_first(reset))
-
-    def test_the_port_of_a_dead_connection_taken_over_by_root(self):
-        """The caller is gone, and the table's row for its address now belongs to somebody else: our own end says so."""
-        with socket.create_server(("127.0.0.1", 0)) as listener:
-            c = socket.create_connection(listener.getsockname())
-            conn, _ = listener.accept()
-            self.addCleanup(conn.close)
-            port, ours = c.getsockname()[1], conn.getsockname()[1]
-            c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
-            peer, name = conn.getpeername(), conn.getsockname()
-            c.close()
-            time.sleep(0.05)
-            net = self.ctx.proc / "net"
-            os.unlink(net / "tcp")
-            (net / "tcp").write_text("  sl\n   0: 0100007F:%04X 0100007F:%04X 01 0:0 0:0 0 %d 0 777 1 0\n"
-                                     % (port, ours, self.ctx.root_uid))
-            fake = mock.Mock(wraps=conn)
-            fake.getpeername.side_effect, fake.getsockname.side_effect = lambda: peer, lambda: name
-            self.assertIsNone(who.peer_uid(self.ctx, fake))
-
-    def test_rows_that_do_not_count(self):
-        """Another connection's row, one without an inode, one that is not established, and an unreadable table."""
-        net = self.ctx.proc / "net"
-        with socket.create_server(("127.0.0.1", 0)) as listener:
-            c = socket.create_connection(listener.getsockname())
-            conn, _ = listener.accept()
-            self.addCleanup(conn.close)
-            self.addCleanup(c.close)
-            os.unlink(net / "tcp")
-            os.unlink(net / "tcp6")
-            a, b, me = c.getsockname()[1], conn.getsockname()[1], os.getuid()
-            row = "   0: 0100007F:%04X 0100007F:%04X %s 0:0 0:0 0 %d 0 %d 1 0\n"
-            six = "   0: 0000000000000000FFFF00000100007F:%04X 0000000000000000FFFF00000100007F:%04X 01 0:0 0:0 0 %d 0 9 1\n"
-            for text, name, want in ((row % (a, b, "01", me, 9), "tcp", me), (row % (b, a, "01", me, 9), "tcp", None),
-                                     (row % (a, b, "01", me, 0), "tcp", None), (row % (a, b, "05", me, 9), "tcp", None),
-                                     (row % (a, b, "06", me, 9), "tcp", None), (six % (a, b, me), "tcp6", me),
-                                     ("", "tcp", None)):
-                with self.subTest(text=text):
-                    (net / name).write_text("  sl  local_address\n" + text)
-                    self.assertEqual(who.peer_uid(self.ctx, conn), want)
-                    os.unlink(net / name)
-            self.assertIsNone(who.peer_uid(self.ctx, conn))
+            with conn:
+                self.assertNotEqual(who.peer_uid(conn), 0)
+                self.assertNotEqual(who.peer_uid(c), 0)
 
 
 class RequestTest(GateCase):
@@ -269,7 +228,7 @@ class RequestTest(GateCase):
         head = "\r\n".join(["POST /begin HTTP/1.1"] + ["%s: %s" % kv for kv in self.gate.headers(
             b"x" * 100, Origin="https://evil.example")]).encode() + b"\r\n\r\n"
         t0 = time.monotonic()
-        with socket.create_connection(("127.0.0.1", self.gate.port), timeout=5) as s:
+        with self.gate.connect(5) as s:
             s.sendall(head)
             self.assertEqual(s.recv(12), b"HTTP/1.1 403")
         self.assertLess(time.monotonic() - t0, 2)
@@ -292,8 +251,7 @@ class RequestTest(GateCase):
     def test_a_head_and_a_body_in_small_pieces(self):
         body = json.dumps({"action": "self-test"}).encode()
         data = "\r\n".join(["POST /api/begin HTTP/1.1"] + ["%s: %s" % kv for kv in self.gate.headers(body)]).encode()
-        with socket.create_connection(("127.0.0.1", self.gate.port), timeout=5) as s:
-            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        with self.gate.connect(5) as s:
             for i in range(0, len(data + b"\r\n\r\n" + body), 7):
                 s.sendall((data + b"\r\n\r\n" + body)[i:i + 7])
             self.assertEqual(read_answer(s)[0], 200)
@@ -1027,7 +985,7 @@ class FloodTest(GateCase):
                 ["POST /history HTTP/1.1"] + ["%s: %s" % kv for kv in gate.headers(b"x" * 50)]).encode() + b"\r\n\r\nx"):
             with self.subTest(first=first[:30]):
                 t0 = time.monotonic()
-                with socket.create_connection(("127.0.0.1", gate.port), timeout=5) as s:
+                with gate.connect(5) as s:
                     s.sendall(first)
                     done = threading.Event()
 
@@ -1050,7 +1008,7 @@ class FloodTest(GateCase):
         head = "\r\n".join(["POST /history HTTP/1.1"] + ["%s: %s" % kv for kv in gate.headers(b"{}", **over)])
         out = []
         for _ in range(n):
-            s = socket.create_connection(("127.0.0.1", gate.port), timeout=5)
+            s = gate.connect(5)
             self.addCleanup(s.close)
             s.sendall(head.encode() + b"\r\n\r\n")
             out.append(s)
@@ -1099,7 +1057,7 @@ class FloodTest(GateCase):
         self.ok(gate.call("history"))
         gate.thread.join(5)
         self.assertFalse(gate.thread.is_alive())
-        s = socket.create_connection(("127.0.0.1", gate.port), timeout=1)     # the socket is systemd's: it stays open
+        s = gate.connect(1)     # the socket is systemd's: it stays open
         s.close()
 
     def test_an_error_nobody_expected_says_nothing(self):
@@ -1182,6 +1140,23 @@ class MainTest(unittest.TestCase):
                     {"LISTEN_PID": str(os.getpid())}):
             with self.subTest(env=env), self.assertRaises(RuntimeError):
                 inherited_socket(env)
+
+    def test_only_the_socket_file(self):
+        """A port, another file, a datagram socket or one that does not listen: the gate does not start on it."""
+        code = ("import os,socket,sys; sys.path.insert(0, %r)\n"
+                "from zeus_root_gate.server import inherited_socket\n"
+                "kind, path = sys.argv[1:]\n"
+                "s = socket.create_server(('127.0.0.1', 0)) if kind == 'port' else socket.socket(socket.AF_UNIX,"
+                " socket.SOCK_DGRAM if kind == 'datagram' else socket.SOCK_STREAM)\n"
+                "if kind != 'port': s.bind(path + ('x' if kind == 'elsewhere' else ''))\n"
+                "if kind in ('good', 'elsewhere'): s.listen()\n"
+                "os.dup2(s.fileno(), 3)\n"
+                "try: inherited_socket({'LISTEN_PID': str(os.getpid()), 'LISTEN_FDS': '1'}, path); print('ok')\n"
+                "except RuntimeError: print('refused')\n") % str(root_support.ROOT)
+        for kind in ("good", "port", "elsewhere", "datagram", "not listening"):
+            with self.subTest(kind), tempfile.TemporaryDirectory() as tmp:
+                out = subprocess.run([sys.executable, "-I", "-c", code, kind, tmp + "/s"], capture_output=True, text=True)
+                self.assertEqual(out.stdout.strip(), "ok" if kind == "good" else "refused", out.stderr)
 
     def test_a_start_that_cannot_work_waits(self):
         from zeus_root_gate import __main__ as main
