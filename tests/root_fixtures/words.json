@@ -1,0 +1,26 @@
+{
+ "sitting": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqA",
+ "keys": [
+  {
+   "action": "restart-bluetooth",
+   "alg": -7,
+   "credentialId": "AQIDBA",
+   "publicKey": "BQYHCA",
+   "userId": "ERITFA"
+  },
+  {
+   "action": "close-media-lan",
+   "alg": -257,
+   "credentialId": "CQoLDA",
+   "publicKey": "DQ4PEA",
+   "userId": "FRYXGA"
+  }
+ ],
+ "words": [
+  "month",
+  "scheme",
+  "trick",
+  "swallow",
+  "essay"
+ ]
+}

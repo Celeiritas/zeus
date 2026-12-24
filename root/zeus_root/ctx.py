@@ -46,6 +46,7 @@ class Ctx:
     tz: Optional[tzinfo]   # Ctx.system(): the zone of /etc/localtime (server_zone); None = Python's local zone
     cmd: Callable[[list, float], CmdResult]
     ask: Callable[[str], str]
+    tell: Callable[[str], None] = print    # Ctx.system(): the same terminal as ask, never a pipe or a file
     script_limit_s: float = 120
     undo_limit_s: float = 120
     lock_wait_s: float = 30
@@ -67,7 +68,7 @@ class Ctx:
         return cls(etc=Path("/etc/zeus-root"), run=Path("/run/zeus-root"), lib=Path("/var/lib/zeus-root"),
                    log=Path("/var/log/zeus-root"), libexec=Path("/usr/local/libexec/zeus-root"), proc=Path("/proc"),
                    root_uid=0, gate_uid=gate_uid, gate_gid=gate_gid, now=time.time, tz=server_zone(),
-                   cmd=run_command, ask=ask_terminal, boot=boot_clock, fail_pause_s=FAIL_PAUSE_S)
+                   cmd=run_command, ask=ask_terminal, tell=tell_terminal, boot=boot_clock, fail_pause_s=FAIL_PAUSE_S)
 
 
 def server_zone(path=LOCALTIME):
@@ -141,10 +142,14 @@ def run_command(argv, timeout):
 
 def ask_terminal(prompt):
     """Put one question on the controlling terminal and read one line back. Never stdin, which a caller can fill
-    from a pipe: the typed questions of `enroll` must come from a person. No terminal raises NoTerminal."""
+    from a pipe: the typed questions of `enroll` must come from a person. What was typed before the question was on
+    screen is thrown away, so a pasted block cannot answer it. (A program that runs its own terminal still can; root
+    cannot tell.) No terminal raises NoTerminal."""
+    import termios
     try:
         with open("/dev/tty", "w", encoding="utf-8") as out, \
                 open("/dev/tty", encoding="utf-8", errors="replace") as inp:
+            termios.tcflush(inp.fileno(), termios.TCIFLUSH)
             out.write(prompt)
             out.flush()
             line = inp.readline()
@@ -153,6 +158,16 @@ def ask_terminal(prompt):
     if not line:
         raise NoTerminal("the terminal closed")
     return line.rstrip("\r\n")
+
+
+def tell_terminal(text):
+    """Say something to the owner on the terminal the questions are on. Not stdout: `| tee` would leave a pairing code in
+    a file, and a wrapper could hide or change what the owner is asked to judge."""
+    try:
+        with open("/dev/tty", "w", encoding="utf-8") as out:
+            out.write(text + "\n")
+    except OSError:
+        raise NoTerminal("no terminal: run this in a terminal") from None
 
 
 def iso(ctx, t):

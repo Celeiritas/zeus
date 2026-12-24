@@ -18,6 +18,7 @@ prefs` (`OperatorUser`), written from memory; the install's self-test (Z5) confi
 does not read as expected is a refusal (fail closed).
 """
 import re
+from typing import NamedTuple
 
 from . import canon
 from .ctx import GATE_SOCKET
@@ -46,6 +47,31 @@ def _json(ctx, argv):
     except canon.Malformed:
         return None
     return obj if isinstance(obj, dict) else None
+
+
+class Device(NamedTuple):
+    name: str                  # one part of a DNS name, for people
+    node_id: str               # Tailscale's stable node id, what every check compares
+    login: str
+
+
+def device(text):
+    """What `tailscale whois --json <address>` printed, as a Device; None when it names no device of a person (nobody
+    there, a tagged device) or does not read as expected."""
+    try:
+        who = canon.strict_loads(text.encode("utf-8"))
+        node, user = who["Node"], who["UserProfile"]
+        node_id, name, login = node["StableID"], node.get("ComputedName") or node["Name"], user["LoginName"]
+        tags = node.get("Tags")
+    except (canon.Malformed, KeyError, TypeError, AttributeError, UnicodeEncodeError):
+        return None
+    if tags or not all(isinstance(x, str) for x in (node_id, name, login)):
+        return None
+    name = name.split(".")[0]
+    if not re.fullmatch(r"[!-~]{1,128}", node_id) or not re.fullmatch(r"[!-~]{1,256}", login) \
+            or not re.fullmatch(r"[A-Za-z0-9-]{1,63}", name):
+        return None
+    return Device(name, node_id, login)
 
 
 def _port_of(hostport):

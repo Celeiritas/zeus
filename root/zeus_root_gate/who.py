@@ -13,14 +13,13 @@ import threading
 import time
 from typing import NamedTuple
 
-from zeus_root import canon, config
+from zeus_root import config, serve
 from zeus_root.serve import TAILSCALE
 
 from .refusal import Refused
 
 COMMAND_S = 5                  # one question to tailscaled
 OWN_KEEP_S = 60                # how long the server's own addresses are remembered
-_NAME = re.compile(r"[A-Za-z0-9-]{1,63}")   # one part of a DNS name
 
 
 class Caller(NamedTuple):
@@ -119,16 +118,7 @@ class Who:
         return Caller(login, node, node_id, str(ip))
 
     def _device(self, ip, login):
-        try:
-            who = canon.strict_loads(self._ask("whois", "--json", ip).encode("utf-8"))
-            device, user = who["Node"], who["UserProfile"]
-            node_id, name, owner = device["StableID"], device.get("ComputedName") or device["Name"], user["LoginName"]
-            tags = device.get("Tags")
-        except (canon.Malformed, KeyError, TypeError, AttributeError, UnicodeEncodeError):
-            raise Refused("identity") from None
-        if tags or owner != login or not isinstance(node_id, str) or not config.NODE_ID_RE.fullmatch(node_id):
+        got = serve.device(self._ask("whois", "--json", ip))
+        if got is None or got.login != login:
             raise Refused("identity")
-        name = name.split(".")[0] if isinstance(name, str) else ""
-        if not _NAME.fullmatch(name):
-            raise Refused("identity")
-        return name, node_id
+        return got.name, got.node_id

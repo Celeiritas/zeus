@@ -63,7 +63,7 @@ _LOG_OPEN = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0
 # {title} is the entry's title. Serve's reasons are serve.REASONS (class other, attention serve-changed).
 RUNNER_REFUSALS = {
     "busy": ("other", None, "Another root change was running, so this one did not start. Nothing ran; try again."),
-    "paused": ("other", None, "Root changes are paused for now. Nothing ran."),
+    "paused": ("other", None, "Changes are paused for now. Nothing ran. To end the pause, run at the PC: sudo zeus-root resume"),
     "rate-limit": ("other", None, "{title} ran too recently or too often today. Nothing ran."),
     "game": ("other", None, "A game is running, so {title} did not start. Nothing ran."),
     "script-changed": ("other", "list-changed", "The script of {title} changed since the list was made. Nothing ran."),
@@ -472,6 +472,12 @@ def _line(s, rec, run, v=None):
     return line
 
 
+def _signed_fields(rec):
+    """What the challenge was made of, for the line of an accepted record: verify-log then checks that the phone signed
+    this very action. The nonce is no secret any more: a run that waits has no line yet, and only its nonce checks in."""
+    return {"nonce": rec["nonce"], "exp": rec["exp"], "params": rec["params"]}
+
+
 def _refuse_unverified(s, rec, r, extra):
     """Refuse a record root does not verify in this start (root's files broken): spend its nonce without an exp,
     then the line and the result. False when the spend failed (nothing written; the entry waits in work/)."""
@@ -506,7 +512,7 @@ def _record(s, rec):
         return False
     state.set_counter(ctx, v.key.ref, v.auth.count, v.auth.bs, rec["exp"])
     if rec["type"] == "check-key":
-        logs.append_run(ctx, dict(_line(s, rec, run, v), outcome="key-checked"))
+        logs.append_run(ctx, dict(_line(s, rec, run, v), outcome="key-checked", **_signed_fields(rec)))
         logs.write_result(ctx, run, action=rec["action"], state="done", sentence=SENTENCES["key-checked"])
         return True
     entry = ld.actions.get(rec["action"])
@@ -596,7 +602,7 @@ def _run(s, rec, run, entry, v):
     ctx = s.ctx
     s.ran = True
     state.note_run(ctx, entry.id)
-    line = _line(s, rec, run, v)
+    line = dict(_line(s, rec, run, v), **_signed_fields(rec))
     armed = entry.can_cut_you_off     # then the wait is on disk before the script starts: this start may die with it
     if armed and not reach.arm(ctx, run, entry, rec["seen"], dict(line, outcome="failed", crashed=True,
                                                                   started=iso(ctx, ctx.now()))):
