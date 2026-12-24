@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.4 – 2026-12-24
 - **The Throne page is built again only for news.** Every look at Zeus (each 15 seconds, and after each button) replaced all cards even when nothing had changed, because the time of the look counted as a change. A press at that moment could be lost, and the keyboard focus could fall off the page. Now the cards stay, and the times on them ("3 h ago") move on in place.
 - **A Deploy armed by a click** (a screen reader's or a switch's) and a button under a finger are never replaced, also while another program deploys. Before, the armed Deploy went back to its start within 2 seconds, so the second click could not confirm.
 - **Check main again and Install ... again** keep the keyboard focus after Zeus has answered.
