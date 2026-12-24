@@ -1,0 +1,236 @@
+"""zeus-root keys, revoke, rebind, pause, resume and verify-log (root/zeus_root/commands.py, design §16.10)."""
+import json
+import os
+from unittest import mock
+
+from tests.root_support import Phone, whois
+from tests.test_root_enroll import Desk
+from tests.test_root_runner import FAIL_AFTER, RunnerCase
+from zeus_root import canon, cli, commands, config, state
+from zeus_root.ctx import CmdResult
+
+NEW_IP = "192.0.2.50"
+
+
+class CommandCase(RunnerCase):
+    def setUp(self):
+        super().setUp()
+        self.phone = Phone(self.ctx)
+        self.pc = Phone(self.ctx, action="self-test", node_id="nPC2CNTRL")
+
+    def cli(self, *argv, answers=()):
+        """(exit code, everything it said)."""
+        self.desk = Desk(answers)
+        self.ctx.ask = self.desk.ask
+        with mock.patch("builtins.print", lambda text="", **kw: self.desk.say(str(text))):
+            code = cli.main(list(argv), self.ctx)
+        return code, self.desk.text
+
+    def key(self, phone):
+        return config.load_keys(self.ctx)[phone.key.ref]
+
+    def at_new_address(self, *args, **kw):
+        self.ctx.cmd.answers[("/usr/bin/tailscale", "whois", "--json", NEW_IP)] = CmdResult(0, whois(*args, **kw), "")
+
+
+class KeysTest(CommandCase):
+    def test_keys_shows_no_ids(self):
+        code, text = self.cli("keys")
+        self.assertEqual(code, 0)
+        for phone in (self.phone, self.pc):
+            self.assertIn(phone.key.ref, text)
+            self.assertNotIn(canon.b64u_encode(phone.key.id), text)
+            self.assertNotIn(canon.b64u_encode(phone.key.user), text)
+
+    def test_none(self):
+        config.save_keys(self.ctx, {})
+        self.assertIn("No key is registered", self.cli("keys")[1])
+
+    def test_usage(self):
+        for argv in (["revoke"], ["revoke", "a", "b"], ["rebind", "a"], ["keys", "x"], ["pause", "x"], ["nothing"], []):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.cli(*argv)[0], 2)
+
+    def test_a_keys_file_that_does_not_read_back(self):
+        (self.ctx.etc / "keys.json").write_text("{")
+        for argv in (["keys"], ["revoke", "x"], ["verify-log"]):
+            code, text = self.cli(*argv, answers=["yes"])
+            self.assertEqual(code, 1)
+            self.assertIn("does not read back", text)
+
+
+class RevokeTest(CommandCase):
+    def test_by_ref_and_by_device(self):
+        code, text = self.cli("revoke", self.phone.key.ref, answers=["yes"])
+        self.assertEqual(code, 0, text)
+        self.assertIsNotNone(self.key(self.phone).revoked)
+        self.assertIsNone(self.key(self.pc).revoked)
+        self.assertEqual(self.cli("revoke", "nPC2CNTRL", answers=["yes"])[0], 0)
+        self.assertIsNotNone(self.key(self.pc).revoked)
+        labels = json.loads((self.ctx.etc / "labels.json").read_text())["labels"]
+        self.assertTrue(all(row["revoked"] for row in labels))
+        self.assertEqual(self.cli("revoke", "nPC2CNTRL", answers=["yes"])[0], 1)          # nothing left to end
+
+    def test_a_revoked_key_starts_nothing(self):
+        rec = self.phone.record()
+        self.cli("revoke", "phone", answers=["yes"])
+        self.put(rec)
+        self.start()
+        self.assertEqual((self.line(rec)["reason"], self.ran()), ("revoked-key", []))
+
+    def test_only_a_yes(self):
+        for answers in (["no"], [""], []):
+            self.assertEqual(self.cli("revoke", "phone", answers=answers)[0], 1)
+            self.assertIsNone(self.key(self.phone).revoked)
+
+    def test_it_works_while_other_files_are_broken(self):
+        (self.ctx.etc / "actions.json").write_text("{")
+        os.chmod(self.ctx.etc / "config.json", 0o666)
+        self.assertEqual(self.cli("revoke", "phone", answers=["yes"])[0], 0)
+        self.assertIsNotNone(self.key(self.phone).revoked)
+
+    def test_a_key_registered_while_the_owner_reads_is_kept(self):
+        real = Desk.ask
+
+        def ask(desk, prompt):
+            self.late = Phone(self.ctx, node_id="nTHIRD")
+            return real(desk, prompt)
+        with mock.patch.object(Desk, "ask", ask):
+            self.cli("revoke", self.phone.key.ref, answers=["yes"])
+        self.assertIsNone(self.key(self.late).revoked)
+
+    def test_busy(self):
+        with self.lock_held():
+            code, text = self.cli("revoke", "phone", answers=["yes"])
+        self.assertEqual(code, 1)
+        self.assertIn("try again in a moment", text)
+
+
+class RebindTest(CommandCase):
+    def test_the_keys_follow_the_phone(self):
+        self.at_new_address("nNEW9CNTRL", "phone-1")
+        code, text = self.cli("rebind", "nTEST1CNTRL", NEW_IP, answers=["yes"])
+        self.assertEqual(code, 0, text)
+        for word in ("nTEST1CNTRL", "nNEW9CNTRL", "phone-1", "owner@example.com", self.phone.key.ref):
+            self.assertIn(word, text)
+        k = self.key(self.phone)
+        self.assertEqual((k.node_id, k.node_name, k.user, k.spki), ("nNEW9CNTRL", "phone-1", self.phone.key.user,
+                                                                  self.phone.key.spki))
+        self.assertEqual(self.key(self.pc).node_id, "nPC2CNTRL")
+        old, new = self.phone.record(), self.phone.record(seen={"node_id": "nNEW9CNTRL"}, exp=int(self.ctx.now()) + 150)
+        self.put(old)
+        self.put(new)
+        self.start()
+        self.assertEqual((self.line(old)["reason"], self.line(new)["outcome"]), ("wrong-device", "done"))
+
+    def test_refusals(self):
+        cases = {"another login": lambda: self.at_new_address("n2", "x", "guest@example.com"),
+                 "a tagged device": lambda: self.at_new_address("n2", "x", Tags=["tag:x"]),
+                 "nobody": lambda: self.ctx.cmd.answers.update(
+                     {("/usr/bin/tailscale", "whois", "--json", NEW_IP): CmdResult(1, "", "no")}),
+                 "the same device": lambda: self.at_new_address()}
+        for what, make in cases.items():
+            with self.subTest(what):
+                make()
+                self.assertEqual(self.cli("rebind", "nTEST1CNTRL", NEW_IP, answers=["yes"])[0], 1)
+                self.assertEqual(self.key(self.phone).node_id, "nTEST1CNTRL")
+        self.at_new_address("nNEW9CNTRL")
+        self.assertEqual(self.cli("rebind", "nTEST1CNTRL", NEW_IP, answers=["no"])[0], 1)
+        self.assertEqual(self.cli("rebind", "nTEST1CNTRL", "--help", answers=["yes"])[0], 1)
+        self.assertEqual(self.cli("rebind", "nobody", NEW_IP, answers=["yes"])[0], 1)
+        Phone(self.ctx, node_id="nTHIRD")                       # both devices are called "phone"
+        self.assertIn("more than one device", self.cli("rebind", "phone", NEW_IP, answers=["yes"])[1])
+        self.assertEqual(self.key(self.phone).node_id, "nTEST1CNTRL")
+
+
+class PauseTest(CommandCase):
+    def test_pause_and_resume(self):
+        self.assertEqual(self.cli("pause")[0], 0)
+        self.at(999999)
+        rec = self.phone.record()
+        self.put(rec)
+        self.start()
+        self.assertEqual(self.line(rec)["reason"], "paused")
+        self.assertEqual(self.cli("resume")[0], 0)
+        rec = self.phone.record(exp=int(self.ctx.now()) + 150)
+        self.put(rec)
+        self.start()
+        self.assertEqual(self.line(rec)["outcome"], "done")
+        self.assertIn("no pause", self.cli("resume")[1])
+
+    def test_resume_ends_root_s_own_pause(self):
+        state.set_pause(self.ctx, self.ctx.now() + 3600, "3 counted refusals")
+        self.cli("resume")
+        self.assertIsNone(state.pause_until(self.ctx))
+
+
+class VerifyLogTest(CommandCase):
+    def log(self):
+        (path,) = [p for p in self.ctx.log.iterdir() if p.name.startswith("runs-")]
+        return path
+
+    def fill(self):
+        """Lines of many kinds: done, failed, refused before and after the signature, garbage, a check of a key."""
+        self.scripts(restart_resolved=FAIL_AFTER)
+        other = Phone(self.ctx, action="restart-resolved")
+        records = [self.phone.record(), other.record(), self.phone.record(bad_sig=True),
+                   self.phone.record(exp=int(self.ctx.now()) - 5), self.phone.record(action=canon.CHECK_KEY,
+                                                                                   exp=int(self.ctx.now()) + 160), b"{"]
+        for r in records:
+            self.put(r)
+            self.start()
+
+    def test_a_good_log(self):
+        self.fill()
+        code, text = self.cli("verify-log")
+        self.assertEqual(code, 0, text)
+        self.assertIn("6 lines, 4 signatures checked, all good", text)
+        self.cli("revoke", "phone", answers=["yes"])                       # a revoked key still counts
+        self.assertEqual(self.cli("verify-log")[0], 0)
+
+    def test_every_kind_of_change_shows(self):
+        self.fill()
+        good = self.log().read_bytes()
+        lines = good.splitlines(keepends=True)
+
+        def edit(n, f):
+            obj = json.loads(lines[n])
+            f(obj)
+            return b"".join(lines[:n] + [canon.canonical(obj) + b"\n"] + lines[n + 1:])
+        last = len(lines) - 2                                              # the check of a key: signed
+        cases = {"a line gone": b"".join(lines[:1] + lines[2:]), "a line changed": edit(0, lambda o: o.update(t="x")),
+                 "not JSON": good.replace(b"{", b"[", 1)}
+        for what, data in cases.items():
+            with self.subTest(what):
+                self.log().write_bytes(data)
+                self.assertEqual(self.cli("verify-log")[0], 1)
+        forged = {"does not carry a good signature": lambda o: o["assertion"].update(signature="AAAA"),
+                  "another challenge": lambda o: o.update(challenge="00" * 32),
+                  "no whole signature": lambda o: o.pop("assertion"),
+                  "keys.json does not hold": lambda o: o["key"].update(ref="0" * 16),
+                  "another action": lambda o: o.update(action="close-media-lan")}
+        for why, change in forged.items():
+            with self.subTest(why):
+                self.log().write_bytes(edit(last, change))
+                code, text = self.cli("verify-log")
+                self.assertEqual(code, 1)
+                self.assertIn(why, text)
+
+    def test_an_empty_log(self):
+        self.assertEqual(self.cli("verify-log")[0], 0)
+
+    def test_put_backs_and_undos(self):
+        """The undo's own line has no signature and needs none; the run's line keeps its own."""
+        close = Phone(self.ctx, action="close-media-lan")
+        self.put(close.record())
+        self.start()
+        self.at(700)
+        self.start()
+        code, text = self.cli("verify-log")
+        self.assertEqual(code, 0, text)
+        self.assertIn("2 lines, 1 signatures checked", text)
+
+
+if __name__ == "__main__":
+    import unittest
+    unittest.main()

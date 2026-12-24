@@ -1,0 +1,24 @@
+{
+ "sitting": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqA",
+ "keys": [
+  {
+   "action": "restart-bluetooth",
+   "alg": -7,
+   "credentialId": "AQIDBA",
+   "publicKey": "BQYHCA"
+  },
+  {
+   "action": "close-media-lan",
+   "alg": -257,
+   "credentialId": "CQoLDA",
+   "publicKey": "DQ4PEA"
+  }
+ ],
+ "words": [
+  "rocket",
+  "boy",
+  "shoot",
+  "design",
+  "snow"
+ ]
+}

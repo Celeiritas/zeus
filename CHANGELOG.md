@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.1 – 2026-12-24
+The owner's commands for root actions (Z2c, zeus-root 0.2.1). Still nothing is installed and nothing runs on a server.
+- **`zeus-root enroll`** registers the phone's keys at the terminal of {{PC}}: a 10-minute window, a pairing code, one key per action, and two typed questions (is this your phone; does it show these five words). Nothing is written before both yeses, and no pipe can answer them.
+- **`keys`, `revoke`, `rebind`, `pause`, `resume`, `verify-log`.** A revoked key stays in the file, so the log can still be checked. `rebind` moves a phone's keys to its new device id after its Tailscale app was reinstalled. `verify-log` checks the chain and every signature again.
+
 ## 0.9.0 – 2026-12-24
 The gate and the units of root actions (Z3, zeus-root 0.2.0). Still nothing is installed and nothing runs on a server; Zeus itself is unchanged.
 - **The gate** (`root/zeus_root_gate/`): passes messages between the key page and root's inbox. Every request meets the rules of design §16.4 step 5 in their order: the other end is root's, POST and size, the key page's exact origin, the body, the device and the login, the owner, the limits. Then one of six calls (contract §8c). It hands root whole records only, keeps key refs and never a key id, loads neither `cryptography` nor `zeus`, and ends after two idle minutes.

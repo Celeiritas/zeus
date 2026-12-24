@@ -254,7 +254,7 @@ Where it stands (2026-11-09, version 0.6.1): 0.1 to 0.6 are built and merged (0.
 | 0.5 "the inbox" | §14 tiers (proposed) · the decision inbox: `ask` / `answer` / `asks`, questions on the Throne, `api/throne/summary` | nothing new | the decision inbox is built (0.5.0); tiers 1 and 2 are still a proposal |
 | 0.6 "the staged pack" | staged-pack deploys for a repository whose build needs files only `{{PC}}` has: §15, `zeus stage-request`, kind `staged-pack`, the fixed install script, the Throne's pack card | §14 | built (0.6.0) |
 | 0.7 | power actions as tier 2 (`zeus power gamemode\|desktop\|reboot`) | §14 tier 2 confirmed | planned |
-| root actions (after 0.7, own milestone) | §16 slices Z1 (docs) to Z6, with argus-ui A1 to A3; every slice under `root/` never auto-merges, gets a hostile fresh review and the owner's yes | §14 tier R; Tailscale's operator removed before the install; Hermes's Taildrop without it | Z1, Z2a, Z2b and Z3 built, nothing installed |
+| root actions (after 0.7, own milestone) | §16 slices Z1 (docs) to Z6, with argus-ui A1 to A3; every slice under `root/` never auto-merges, gets a hostile fresh review and the owner's yes | §14 tier R; Tailscale's operator removed before the install; Hermes's Taildrop without it | Z1, Z2 and Z3 built, nothing installed |
 | 1.0 | #13 bootstrap on the server, config-repo `deploy.sh`, first approved deploy of argus-ui, retire the manual line | all above; the journal job | partly: Zeus is installed on the server and argus-ui has been deployed through him with approvals over ssh (seen 2026-11-09); #13 stays open until its two "Done means" boxes are ticked; the journal job is Mnemosyne's |
 
 ## 14. Tiers
@@ -414,7 +414,7 @@ By hand, as §6: the Throne's **Roll back → 0.45.0** hold or `ssh {{SSH}} 'zeu
 **Once, by the owner:** a read-only deploy key for the game's repository (Zeus's own, like §2's private repos) and its ssh alias; the staging folder (`mkdir -p` it, `chmod 700`); the install script copied from the example; the `repos.json` entry through the private config repo; `zeus check-config`.
 
 ## 16. Root actions from the phone
-**Status: designed 2026-11-11; Z2a, Z2b and Z3 are built, nothing is installed.** This section is the public, condensed form of a longer private design (v3, with the threat model's evidence, every screen's words and the review that shaped it); a slice is built from the two together. The first slice (Z1) is this text and `docs/contract.md` §8; what each built part is and what the next ones must provide is in `root/README.md`. The record formats are in `docs/contract.md` §8.
+**Status: designed 2026-11-11; Z2 and Z3 are built, nothing is installed.** This section is the public, condensed form of a longer private design (v3, with the threat model's evidence, every screen's words and the review that shaped it); a slice is built from the two together. The first slice (Z1) is this text and `docs/contract.md` §8; what each built part is and what the next ones must provide is in `root/README.md`. The record formats are in `docs/contract.md` §8.
 
 ### 16.1 What it is for
 Some changes on `{{SERVER}}` need root: a firewall rule, a service restart. Today the owner types a `sudo` line at `{{PC}}`. This adds a second way: **one listed change at a time, approved from `{{PHONE}}` with the fingerprint, for exactly that change, just now.** It adds a way and never replaces `sudo`. The list is fixed and short; it is never a free command.
