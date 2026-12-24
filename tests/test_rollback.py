@@ -9,7 +9,7 @@ import os
 from datetime import timedelta
 from unittest import mock
 
-from zeus import approve, commands, deploy, log, rollback
+from zeus import approve, commands, deploy, log, queue, rollback
 from tests.test_approve import IP, USER
 from tests.test_deploy import DeployBase
 from tests.test_queue import NOW, git
@@ -172,7 +172,7 @@ class RollbackTest(DeployBase):
     def test_install_again_is_refused_while_the_same_version_from_another_commit_deploys(self):
         first, = self.live("4.9.0")
         second, rec = self.approved("4.9.0")
-        now = NOW + timedelta(minutes=1)
+        now = queue.now_local()                                # approve notes the start by the real clock
         self.assertIsNone(commands.request(self.store, self.cfg, "you/app", now=now, out=self.out.append, again=True))
         self.assertIn("Zeus is deploying app 4.9.0 now", self.out[-1])
         self.assertEqual(self.deploy(rec["id"]), 0, self.out)
@@ -238,6 +238,20 @@ class RollbackTest(DeployBase):
         self.assertEqual(self.deploy(rec["id"]), 0, self.out)
         self.assertEqual((self.store.read(rec["id"])["state"], self.state()["deployed"]["sha"]), ("deployed", sha))
 
+    # a run that was cut off
+    def test_a_new_run_closes_the_ones_that_were_cut_off(self):
+        """The lock is one for all repositories: whoever holds it knows that no other deploying record is alive."""
+        sha, rec = self.approved()
+        cut = self.store.write(dict(rec, id="20261020-090000-other-" + sha[:7], repo="you/other", state="deploying"))
+        waits = self.store.write(dict(rec, id="20261020-090001-other-" + sha[:7], repo="you/other"))
+        seen = []
+        real = deploy.run_script
+        with mock.patch.object(deploy, "run_script", lambda *a: seen.append(self.store.read(cut["id"])) or real(*a)):
+            self.assertEqual(self.deploy(rec["id"]), 0, self.out)
+        self.assertEqual((seen[0]["state"], seen[0]["reason"]), ("failed", "the deploy was cut off before it ended"))
+        self.assertTrue((self.store.done / (cut["id"] + ".json")).is_file())
+        self.assertEqual(self.store.read(waits["id"])["state"], "approved", "that one may be next in line")
+
     # zeus rollback by hand
     def test_rollback_by_hand_goes_one_step_back(self):
         first, second = self.live("4.9.0", "4.9.1")
@@ -260,6 +274,16 @@ class RollbackTest(DeployBase):
         self.assertEqual(self.marker.read_text().split()[0], first)
         self.assertEqual(git("rev-parse", "HEAD", cwd=self.clone), first)
         self.assertIn("rolled back to you/app 4.9.0", self.out[-1])
+
+    def test_a_rollback_that_ended_at_once_keeps_its_end(self):
+        self.live("4.9.0", "4.9.1")
+
+        def start(rid):
+            self.store.write(dict(self.store.read(rid), state="failed", reason="the build failed"))
+            return True, "zeus-deploy-x"
+        with mock.patch.object(approve, "start_deploy", start):
+            self.roll()
+        self.assertEqual(self.rollback_record()["state"], "failed")
 
     # the line Zeus prints (issue #27's twin): who approved it, as the signed line has it
     def test_the_rollback_line_names_who_approved_it(self):

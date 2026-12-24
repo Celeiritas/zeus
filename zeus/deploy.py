@@ -346,6 +346,19 @@ def deploy_line(store, rec, outcome, reason, stage, now):
         pass                     # the record and the run log still say what happened
 
 
+def advance(store, rec):
+    with store.lock():
+        store.advance(rec)
+
+
+def close_cut_off(store):
+    """Whoever holds the deploy lock knows that no other deploy is alive, whatever a record says: a reboot or a kill ended
+    it. Said on the record now, or it would look alive for as long as this run holds the lock."""
+    for rec in store.pending(("deploying",)):
+        rec.update(state="failed", reason=queue.CUT_OFF, deploy=dict(rec.get("deploy") or {}, outcome="failed"))
+        advance(store, rec)
+
+
 def run(store, cfg, rid, out=None):
     """The whole deploy (or hand rollback) of one approved record. Returns 0 deployed · 1 failed, rolled back or refused.
     A failure before ZEUS_STAGE=install changed nothing: the record is failed and Zeus holds. A failure after it, a
@@ -353,6 +366,7 @@ def run(store, cfg, rid, out=None):
     Zeus never retries on his own."""
     out = out or (lambda s: None)
     with queue.Lock(store.data / "lock"):
+        close_cut_off(store)
         rec = store.read(rid)
         if rec is None:
             out("zeus deploy-run: no request %s." % rid)
@@ -371,9 +385,9 @@ def run(store, cfg, rid, out=None):
         st = read_state(store, rec["repo"])
         live, back_to = st["deployed"], way_back(st, rec["sha"])   # what runs now; what a failure puts back
         rec["state"] = "deploying"
-        rec["deploy"] = dict(rec.get("deploy") or {}, run_started=queue.stamp(started),
-                             log=config.short(runlog.path))
-        store.write(rec)
+        rec["deploy"] = dict({"unit": "zeus-deploy-" + rid}, **(rec.get("deploy") or {}))
+        rec["deploy"].update(started=True, run_started=queue.stamp(started), log=config.short(runlog.path))
+        advance(store, rec)
         try:
             if repo is None:
                 raise Failed("%s is not in repos.json; nothing was run." % rec["repo"])
@@ -405,7 +419,7 @@ def run(store, cfg, rid, out=None):
                     settle(store, rec["repo"])
                 rec["state"], rec["reason"] = "failed", str(e)
                 rec["deploy"]["outcome"] = "failed"
-                store.write(rec)
+                advance(store, rec)
                 say("failed before the install began, so nothing was changed; holding: %s" % e)
                 deploy_line(store, rec, "failed", str(e), stage, now)
                 alert.raise_("zeus-deploy", "warn", "%s %s failed before the install; nothing was changed: %s"
@@ -424,7 +438,7 @@ def run(store, cfg, rid, out=None):
                 rec["reason"] = "%s; %s was put back and is healthy." % (str(e).rstrip("."), old)
                 rec["deploy"]["outcome"] = "rolled-back"
                 rec["deploy"]["restored"] = {"sha": back_to["sha"], "version": back_to.get("version")}
-                store.write(rec)
+                advance(store, rec)
                 deploy_line(store, rec, "rolled-back", rec["reason"], stage, now)
                 alert.raise_("zeus-deploy", "warn", "%s %s failed and %s was put back: %s" % (name, this, old, e), now)
                 say("rolled back: %s %s runs again" % (rec["repo"], old))
@@ -436,7 +450,7 @@ def run(store, cfg, rid, out=None):
                 message = "%s %s failed and %s could not be restored" % (name, this, old)
             rec["state"], rec["reason"] = "failed", "%s; %s." % (str(e).rstrip("."), message[len(name) + 1:])
             rec["deploy"]["outcome"] = "failed"
-            store.write(rec)
+            advance(store, rec)
             deploy_line(store, rec, "failed", rec["reason"], stage, now)
             alert.raise_("zeus-deploy", "alert", message, now)
             say("failed: %s. Nothing more is tried; look at this log and the Throne." % message)
@@ -451,7 +465,7 @@ def run(store, cfg, rid, out=None):
         rec["state"] = "deployed"
         rec.pop("reason", None)
         rec["deploy"].update(finished=queue.stamp(now), outcome="deployed", install_stage=stage)
-        store.write(rec)
+        advance(store, rec)
         deploy_line(store, rec, "deployed", None, stage, now)
         alert.clear()
         say("%s %s %s (%s)" % ("rolled back to" if rollback else "deployed", rec["repo"], rec["version"] or "",
