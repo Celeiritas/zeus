@@ -10,7 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
-from zeus import commands, config, init, log, queue
+from zeus import commands, config, deploy, init, log, queue
 from tests.test_queue import EXAMPLE, NOW, ROOT, Remote
 
 RE_ID = r"^\d{8}-\d{6}-app-[0-9a-f]{7}(-\d+)?$"
@@ -93,6 +93,25 @@ class CommandsTest(unittest.TestCase):
         rec = self.request()
         self.assertEqual(rec["state"], "refused")
         self.assertIn("already waiting as " + first["id"], rec["reason"])
+
+    def test_request_for_what_is_installed_makes_no_card_unless_asked_to_install_it_again(self):
+        sha = self.remote.commit("4.9.0")
+        (self.data / "state").mkdir(parents=True, exist_ok=True)
+        (self.data / "state" / "you--app.json").write_text(json.dumps({"deployed": {"sha": sha, "version": "4.9.0"}}))
+        with mock.patch.object(deploy, "installed", lambda store, repo, s: s == sha):
+            rec = self.request()
+            self.assertEqual((rec["state"], rec["reason"]), ("refused", "already installed"))
+            self.assertEqual(self.out, ["Nothing new: app 4.9.0 is already installed."])
+            self.remote.commit("4.9.1")                        # main moves on: "again" is still the installed commit
+            rec = commands.request(self.store, self.cfg, "you/app", now=NOW + timedelta(minutes=1), again=True)
+        self.assertEqual((rec["state"], rec["sha"], rec["version"]), ("pending", sha, "4.9.0"))
+        self.assertEqual([r["id"] for r in self.store.pending()], [rec["id"]])
+
+    def test_install_again_needs_something_installed(self):
+        self.remote.commit("4.9.0")
+        self.assertIsNone(commands.request(self.store, self.cfg, "you/app", now=NOW, out=self.out.append, again=True))
+        self.assertEqual(self.out, ["zeus request: Zeus has not deployed you/app yet; there is nothing to install again."])
+        self.assertEqual(self.store.pending(), [])
 
     def test_request_after_a_new_commit_supersedes(self):
         sha, first = self.pending_one()

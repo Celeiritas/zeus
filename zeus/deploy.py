@@ -227,22 +227,41 @@ def run_bash(args, cwd, env, timeout, runlog):
     return code, stage["install"]
 
 
+def http_answer(url):
+    """GET a health address: (status, the JSON object it answers or None). Raises when nothing answers."""
+    with urllib.request.urlopen(url, timeout=5) as r:
+        body, status = r.read(65536), r.status
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        doc = None
+    return status, doc if isinstance(doc, dict) else None
+
+
+def installed(store, repo, sha):
+    """Is this the commit Zeus deployed last, and does the program say it runs that version? Only a clear yes counts:
+    no health.http address, no answer or another version (installed by hand) is a no, so Zeus asks."""
+    live = read_state(store, repo.key).get("deployed") or {}
+    if live.get("sha") != sha or not live.get("version"):
+        return False
+    try:
+        shape, value = check_health_config(repo)
+        status, doc = http_answer(value) if shape == "http" else (None, None)
+    except Exception:                                           # as in health_once: whatever it is, it is not a yes
+        return False
+    return status == 200 and doc is not None and doc.get("version") == live["version"]
+
+
 def health_once(shape, value, want_version):
     """One try of the health check. Returns None when healthy, else why not."""
     if shape == "http":
         try:
-            with urllib.request.urlopen(value, timeout=5) as r:
-                body = r.read(65536)
-                status = r.status
+            status, doc = http_answer(value)
         except Exception as e:                                  # refused, timeout, HTTP error: not healthy yet
             return "GET %s: %s" % (value, e)
         if status != 200:
             return "GET %s answered %d" % (value, status)
-        try:
-            doc = json.loads(body)
-        except ValueError:
-            doc = None
-        if isinstance(doc, dict) and "version" in doc and want_version and str(doc["version"]) != want_version:
+        if doc and "version" in doc and want_version and str(doc["version"]) != want_version:
             return "GET %s says version %s, the commit is %s" % (value, doc["version"], want_version)
         return None
     if shape == "service":

@@ -51,6 +51,7 @@ def build_parser():
     p.set_defaults(func=queue.main)
     p = sub.add_parser("request", help="make a record now for the current main of a repository (the Throne's Re-check)")
     p.add_argument("repo", help="owner/name, as in repos.json")
+    p.add_argument("--again", action="store_true", help="for the commit Zeus deployed last instead, to install it once more")
     p.add_argument("--file", metavar="FILE", help=argparse.SUPPRESS)
     p.set_defaults(func=commands.main_request)
     p = sub.add_parser("stage-request", help="ask for the deploy of a pack staged on the server (kind staged-pack, "

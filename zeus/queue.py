@@ -21,6 +21,7 @@ DONE = ("refused", "superseded", "expired", "declined", "deployed", "failed", "r
 MESSAGE_MAX = 64 * 1024
 STAGED_ONLY = ("%s is a staged-pack repository: its deploys come only from a pack staged on the server and "
                "`zeus stage-request` (docs/design.md §15); nothing was fetched")
+INSTALLED = "already installed"
 GIT_TIMEOUT = 120
 
 
@@ -260,9 +261,10 @@ def one(store, cfg, path, now):
     return admit(store, cfg, msg, now, name)
 
 
-def admit(store, cfg, msg, now, name="request"):
-    """One message (from a file, or made by `zeus request`) to one record: field check, allowlist, duplicate, fetch,
-    on-main, diff, supersede. Every outcome is a record."""
+def admit(store, cfg, msg, now, name="request", again=False):
+    """One message (from a file, or made by `zeus request`) to one record: field check, allowlist, duplicate, already
+    installed (unless the owner asked for it `again`), fetch, on-main, diff, supersede. Every outcome is a record."""
+    from zeus import deploy                     # deploy imports this module
     bad = field_errors(msg)
     sha = msg.get("sha") if isinstance(msg.get("sha"), str) else ""
     repo_key = msg.get("repo") if isinstance(msg.get("repo"), str) else "?"
@@ -283,6 +285,8 @@ def admit(store, cfg, msg, now, name="request"):
         if older["repo"] == repo_key and older["sha"] == sha:
             return store.write(_record(rid, msg, now, cfg, state="refused",
                                        reason="already waiting as %s; nothing was fetched" % older["id"]))
+    if not again and deploy.installed(store, repo, sha):
+        return store.write(_record(rid, msg, now, cfg, state="refused", reason=INSTALLED))
     fetch = Fetch(store, repo)
     if not fetch.run():
         return store.write(_record(rid, msg, now, cfg, state="refused", reason=fetch.error))

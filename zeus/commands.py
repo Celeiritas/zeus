@@ -33,9 +33,10 @@ def changelog_lines(text):
     return lines
 
 
-def request(store, cfg, repo_key, now=None, out=None):
-    """A record for the current main of an allowlisted repository, through the same admission as a Hermes message.
-    Returns the record, or None when nothing was fetched (unknown repository, broken config)."""
+def request(store, cfg, repo_key, now=None, out=None, again=False):
+    """A record for the current main of an allowlisted repository, through the same admission as a Hermes message;
+    with again, for the commit Zeus deployed last, so it can be installed once more. Returns the record, or None when
+    there is none (unknown repository, broken config, a failed fetch, nothing to install again)."""
     now = now or queue.now_local()
     out = out or (lambda s: None)
     if cfg is None or repo_key not in cfg.repos:
@@ -50,21 +51,28 @@ def request(store, cfg, repo_key, now=None, out=None):
     if not fetch.run():
         out("zeus request: " + fetch.error)
         return None
-    code, sha, err = queue.git(["rev-parse", "refs/remotes/origin/" + config.BRANCH], cwd=fetch.where)
-    sha = sha.strip()
-    if code != 0 or not queue.SHA.match(sha):
-        out("zeus request: cannot read %s of %s after the fetch: %s" % (config.BRANCH, repo_key, err.strip()))
-        return None
     deployed = store.deployed(repo_key) or {}
     previous = ((deployed.get("deployed") or {}).get("sha")) if isinstance(deployed.get("deployed"), dict) else None
+    if again:
+        sha = previous
+        if not sha:
+            out("zeus request: Zeus has not deployed %s yet; there is nothing to install again." % repo_key)
+            return None
+    else:
+        code, sha, err = queue.git(["rev-parse", "refs/remotes/origin/" + config.BRANCH], cwd=fetch.where)
+        sha = sha.strip()
+        if code != 0 or not queue.SHA.match(sha):
+            out("zeus request: cannot read %s of %s after the fetch: %s" % (config.BRANCH, repo_key, err.strip()))
+            return None
     code, subject, err = queue.git(["log", "-1", "--format=%s", sha], cwd=fetch.where)
     ver = _blob(fetch, sha, "VERSION")
     msg = {"type": queue.MESSAGE_TYPE, "repo": repo_key, "sha": sha,
            "previous": previous if previous and queue.SHA.match(previous) else None,
            "subject": subject.strip() if code == 0 else "", "version": (ver or "").strip(), "checks": "none",
            "changelog": changelog_lines(_blob(fetch, sha, "CHANGELOG.md")), "seen": queue.stamp(now)}
-    rec = queue.admit(store, cfg, msg, now)
-    out(queue.line(rec))
+    rec = queue.admit(store, cfg, msg, now, again=again)
+    out("Nothing new: %s %s is already installed." % (repo_key.split("/")[-1], rec["version"] or sha[:7])
+        if rec.get("reason") == queue.INSTALLED else queue.line(rec))
     return rec
 
 
@@ -158,7 +166,7 @@ def main_request(args):
     cfg = _config(args, "request")
     if cfg is None:
         return 1
-    rec = request(queue.Store(), cfg, args.repo, out=print)
+    rec = request(queue.Store(), cfg, args.repo, out=print, again=args.again)
     return 0 if rec is not None and rec["state"] == queue.PENDING else 1
 
 

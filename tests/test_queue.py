@@ -1,17 +1,19 @@
 """zeus queue (docs/design.md §3, issue #3): request messages become records, Zeus checks main for himself against a
 local bare repository standing in for GitHub, a newer commit supersedes, a stale one expires, a repository outside the
 allowlist never triggers a fetch, and requests/ is empty after every run."""
+import http.server
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from zeus import config, queue
+from zeus import config, deploy, queue
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "examples" / "repos.example.json"
@@ -21,6 +23,17 @@ NOW = datetime(2026, 10, 21, 9, 0, 12, tzinfo=timezone(timedelta(hours=-6)))
 
 def git(*args, cwd):
     return subprocess.run(["git", *GIT_ID, *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class Health(http.server.BaseHTTPRequestHandler):
+    """A program's health address: it answers what its server was given in `answer`."""
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(self.server.answer)
+
+    def log_message(self, *a):
+        pass
 
 
 class Remote:
@@ -212,6 +225,49 @@ class QueueTest(unittest.TestCase):
         self.assertEqual(recs[0]["state"], "refused")
         self.assertEqual(recs[0]["reason"], "already waiting as %s; nothing was fetched" % first["id"])
         self.assertEqual([r["id"] for r in self.store.pending()], [first["id"]])
+
+    # what is already installed
+    def live(self, sha, version, answer=None):
+        """Zeus deployed sha as version last, and the program's health address answers `answer` (nothing listens when None)."""
+        (self.data / "state").mkdir(parents=True, exist_ok=True)
+        (self.data / "state" / "you--app.json").write_text(json.dumps({"deployed": {"sha": sha, "version": version}}))
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Health)
+        srv.answer = json.dumps(answer).encode()
+        if answer is None:
+            srv.server_close()                                 # the port is closed again: the program does not answer
+        else:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+        self.cfg.repos["you/app"].health = {"http": "http://127.0.0.1:%d/api/health" % srv.server_port}
+
+    def test_the_commit_that_is_installed_and_runs_is_refused(self):
+        sha = self.remote.commit("4.9.0")
+        self.live(sha, "4.9.0", {"ok": True, "version": "4.9.0"})
+        for i in range(2):                                     # the same commit twice: neither one asks
+            self.message(sha)
+            rec = self.run_queue(now=NOW + timedelta(minutes=i))[0][0]
+            self.assertEqual((rec["state"], rec["reason"]), ("refused", "already installed"))
+        self.assertEqual(self.store.pending(queue.WAITING), [])
+        self.assertEqual(len(self.store.history()), 2)
+
+    def test_the_same_version_from_another_commit_still_asks(self):
+        old = self.remote.commit("4.9.0")
+        new = self.remote.commit("4.9.0")
+        self.live(old, "4.9.0", {"ok": True, "version": "4.9.0"})
+        self.message(new, previous=old)
+        self.assertEqual(self.run_queue()[0][0]["state"], "pending")
+
+    def test_zeus_still_asks_when_he_cannot_tell_what_runs(self):
+        sha = self.remote.commit("4.9.0")
+        self.message(sha)
+        for version, answer in (("4.9.0", {"ok": True, "version": "4.10.0"}),       # another version was installed by hand
+                                ("4.9.0", {"ok": True}), ("4.9.0", ["4.9.0"]), ("4.9.0", None), ("", {"version": ""})):
+            self.live(sha, version, answer)
+            self.assertFalse(deploy.installed(self.store, self.cfg.repos["you/app"], sha), (version, answer))
+        self.cfg.repos["you/app"].health = {"exec": "zeus check-config"}             # says nothing about a version
+        self.assertFalse(deploy.installed(self.store, self.cfg.repos["you/app"], sha))
+        self.assertEqual(self.run_queue()[0][0]["state"], "pending")
 
     # superseding and expiry
     def test_a_second_commit_supersedes_the_first(self):
