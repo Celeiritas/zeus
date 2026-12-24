@@ -7,6 +7,7 @@ changed); one after it puts back what was live before, once (docs/design.md §6,
 import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -294,12 +295,39 @@ def installed(store, repo, sha):
     live = read_state(store, repo.key)["deployed"] or {}
     if live.get("sha") != sha or not live.get("version") or in_doubt(store, repo.key):
         return False
+    return running(repo) == live["version"]
+
+
+def running(repo):
+    """The version the program says it runs, at its health.http address; None when it has none or gives no clear answer."""
     try:
         shape, value = check_health_config(repo)
         status, doc = http_answer(value) if shape == "http" else (None, None)
-    except Exception:                                           # as in health_once: whatever it is, it is not a yes
-        return False
-    return status == 200 and doc is not None and doc.get("version") == live["version"]
+    except Exception:                                           # as in health_once: whatever it is, it is no answer
+        return None
+    version = doc.get("version") if status == 200 and doc is not None else None
+    return version if isinstance(version, str) and version else None
+
+
+def numbers(version):
+    """'4.36.0' -> [4, 36, 0, 0]; None for anything that is not numbers and dots (plugin/plugin.py vtuple(), the same)."""
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,9}(\.[0-9]{1,9}){0,3}", version):
+        return None
+    n = [int(x) for x in version.split(".")]
+    return n + [0] * (4 - len(n))
+
+
+def newer_live(store, repo, fetch, rec):
+    """What runs now, in words, when the request is older than that; else None. The newest request replaces the ones that
+    wait, but a version installed by hand, or a message that comes late, leaves one behind. When what runs is Zeus's own
+    last deploy (or gives no answer) the commits decide: a newer commit may carry a lower version, and a main that was
+    set back makes nothing older. When something else runs, only its version is known, so the numbers decide."""
+    live, runs = read_state(store, repo.key)["deployed"] or {}, running(repo)
+    if live.get("sha") and runs in (None, live.get("version")):
+        behind = fetch.older(rec["sha"], live["sha"]) and fetch.on_main(live["sha"])
+        return (live.get("version") or live["sha"][:7]) if behind else None
+    a, b = numbers(rec.get("version")), numbers(runs)
+    return runs if a and b and a < b else None
 
 
 def health_once(shape, value, want_version):
