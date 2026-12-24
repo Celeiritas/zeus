@@ -2,8 +2,10 @@
 
 ## 0.8.4 – 2026-12-24
 - **The Throne page is built again only for news.** Every look at Zeus (each 15 seconds, and after each button) replaced all cards even when nothing had changed, because the time of the look counted as a change. A press at that moment could be lost, and the keyboard focus could fall off the page. Now the cards stay, and the times on them ("3 h ago") move on in place.
-- **A Deploy armed by a click** (a screen reader's or a switch's) and a button under a finger are never replaced, also while another program deploys. Before, the armed Deploy went back to its start within 2 seconds, so the second click could not confirm.
-- **Check main again and Install ... again** keep the keyboard focus after Zeus has answered.
+- **A Deploy armed by a click** (a screen reader's or a switch's) and a button under a finger are not replaced by news about something else, for 10 seconds at most. Before, the armed Deploy went back to its start within 2 seconds while another program deployed, so the second click could not confirm.
+- **A hold is for what the card shows.** When that request (or what Roll back would put back) changes or goes, the hold or the armed button ends, nothing is sent, and the page says so.
+- **The keyboard focus is not lost** when a card or button goes. After Check main again it is on that button; after Install ... again on the name of the new card; else on the heading of the section.
+- **Zeus refuses a yes for something older than what runs,** also over ssh, before he asks Janus and once more after. Until now only the page held it back. He goes by the commit when what runs is his own last deploy, else by the version the program answers. The owner's own way back is Roll back, as before.
 
 ## 0.8.3 – 2026-12-24
 Zeus asks only for real decisions. The hold, "one yes for one exact commit" and the allowlist are as they were.

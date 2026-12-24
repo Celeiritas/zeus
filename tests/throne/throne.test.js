@@ -11,6 +11,8 @@
 // lines of notes, the notes folded and shown without markdown marks, Decline 16 px away, one Check main again per program,
 // Roll back folded when the record differs, History 5 rows then Show older, 44 px controls, sizes 16/14/12 and weights
 // 400/600, no sideways scroll at 360 px.
+// 0.8.4, built again only for news: the same page and focus when nothing changed; a press or an armed Deploy keeps its card for a
+// while, but a hold sends nothing once its own request has changed; after a redraw the focus is never lost to the body.
 // 0.8.3, only real decisions: a repeat request (already installed, already waiting) is folded in History and never a failure,
 // Install ... again asks Zeus for a request and installs nothing, a running deploy names the version that would come back.
 const {BASE, check, page, center, noOverflow, shot, run} = require('./lib');
@@ -40,6 +42,12 @@ async function reread(q, act) {
   const got = q.waitForResponse(r => r.request().method() === 'GET' && /\/api\/throne\/?$/.test(r.url()));
   await act(); await (await got).finished();
   await q.evaluate(() => new Promise(r => setTimeout(() => requestAnimationFrame(() => r()), 50)));
+}
+// Elaia's 15 s refresh, now. Her own state is not what is tested, so she gets the one the page has: reading it anew starts dozens
+// of stand-in commands, which takes a busy machine longer than any wait here
+async function elaia(q) {
+  const state = await q.evaluate(() => S), at = /\/api\/state$/;
+  await q.route(at, r => r.fulfill({json: state})); await q.evaluate(() => refresh()); await q.unroute(at);
 }
 // While a card moves into place the browser reports 43.999996 for a 44 px button, so heights are rounded to a hundredth.
 const tall = async l => Math.round((await l.boundingBox()).height * 100) / 100;
@@ -193,6 +201,7 @@ run(async b => {
   check(JSON.stringify(calls().find(c => c[0] === 'answer')) === JSON.stringify(['answer', 'ask-20261109-070000-spartamelee', '--index', '1', '--user', 'owner@example.com', '--ip', '203.0.113.7']),
     'Enter on an option answers that ask with its number, passing who is answering');
   check(/Answered/.test(await k.locator('#tstatus').textContent()), 'the status line says it was answered');
+  check(await k.evaluate(() => document.activeElement.id === 't-wait'), 'the answered card went: the focus is on the heading, not on the page body');
   // Space on an option of the other ask
   await k.locator('.ask[data-id="ask-20261109-080000-zeus"] button.opt2').focus(); await k.keyboard.press(' ');
   await k.locator('.ask').first().waitFor({state: 'detached', timeout: 5000});
@@ -219,6 +228,8 @@ run(async b => {
   await pr.locator('.ask').waitFor({state: 'detached', timeout: 5000});
   check(await pr.evaluate(() => glints.length === 0), 'reduced motion: answering moves nothing');
 
+  for (const c of b.contexts()) await c.close();   // the pages above are done; each open one asks Elaia for everything every 15 s
+
   // ---- 0.7.0: readable on a phone ----
   for (const f of ['queue', 'queue/.done', 'log']) for (const n of fs.readdirSync(path.join(D, f))) if (/\.(json|log)$/.test(n)) fs.unlinkSync(path.join(D, f, n));
   const srv = http.createServer((q, s) => { const m = /^\/v\/([\w.+-]+)$/.exec(q.url); s.writeHead(m ? 200 : 404, {'Content-Type': 'application/json'}); s.end(m ? JSON.stringify({ok: true, version: m[1]}) : '{}'); });
@@ -233,7 +244,8 @@ run(async b => {
   for (let i = 0; i < 25; i++) NOTES.push(`## Part ${i + 1}`, `- **Bold ${i}** with \`code_${i}\` and *soft* words`, `- a [link ${i}](https://example.com/${i}) stays words`, `Plain line ${i} about \`~/.config/x-${i}.json\`.`, '', `### Small heading ${i}`);
   const FRESH = '20261111-050000-argus-ui-1111111', OLD = '20261101-050000-argus-ui-3333333';
   rec(FRESH, {sha: '1'.repeat(40), version: '4.37.0', subject: 'Merge pull request #41 from you/feat/x', changelog: NOTES.slice(0, 150)});
-  rec(OLD, {sha: '3'.repeat(40), version: '4.33.0', subject: 'Merge pull request #40 from you/feat/y', changelog: ['## 4.33.0', '- **Pads is now Controllers.**'], expires: iso(30)});
+  const OLDREC = {sha: '3'.repeat(40), version: '4.33.0', subject: 'Merge pull request #40 from you/feat/y', changelog: ['## 4.33.0', '- **Pads is now Controllers.**'], expires: iso(30)};
+  rec(OLD, OLDREC);
   const STATES = ['deployed', 'declined', 'superseded', 'expired', 'failed', 'deployed', 'rolled-back', 'declined', 'deployed', 'superseded', 'deployed', 'expired'];
   STATES.forEach((st, i) => { const id = `202610${String(10 + i).padStart(2, '0')}-090000-argus-ui-${String(i).padStart(7, '0')}`;
     rec(id, {state: st, version: `4.${20 + i}.0`, reason: st === 'deployed' ? undefined : `it was ${st}`});
@@ -318,9 +330,24 @@ run(async b => {
   await reread(m, async () => { await m.keyboard.press('Enter'); await m.locator('#tstatus', {hasText: 'hermes 0.9.0 now needs your yes.'}).waitFor({timeout: 5000}); });
   check(await unmoved(m), 'Zeus answered and nothing changed: the page is not built again');
   check(await again.isEnabled() && await again.evaluate(b => b === document.activeElement), 'the button he pressed works again and keeps the keyboard focus');
-  await m.locator('#t-repeats').focus(); await reread(m, () => m.evaluate(() => refresh()));
+  await m.locator('#t-repeats').focus(); await reread(m, () => elaia(m));
   check(await unmoved(m) && await m.evaluate(() => document.activeElement.id === 't-repeats'), "Elaia's 15 s refresh with nothing new: the same page, the focus where it was");
   check(JSON.stringify(calls().slice(before)) === JSON.stringify([['request', 'you/hermes', '--again']]), 'Install again asks Zeus for a request, and nothing else');
+  // now Zeus does make the card, so the button goes: the focus goes to the card it asked for, and stays in the section when that goes too
+  const on = (q, sel) => q.evaluate(s => document.activeElement.matches(s), sel), AGAIN = '20261111-040000-hermes-ddddddd';
+  rec(AGAIN, {repo: 'you/hermes', sha: 'd'.repeat(40), version: '0.9.0'});
+  await again.focus(); await m.keyboard.press('Enter'); await again.waitFor({state: 'detached', timeout: 10000});
+  check(await on(m, `.tablet[data-id="${AGAIN}"] h4`), 'Install again made a card: the keyboard focus is on its name');
+  fs.unlinkSync(path.join(D, 'queue', AGAIN + '.json')); await elaia(m); await again.waitFor({timeout: 10000});
+  check(await on(m, '#t-wait'), 'the card with the focus went: the focus is on the heading of its section, not on the page body');
+  // news while Zeus answers Check main again: the button is a new one then
+  let release; const waits = new Promise(r => { release = r; });
+  await m.route(/\/api\/throne\/recheck$/, async r => { await waits; await r.fulfill({json: {ok: true, code: 0, msg: ''}}); });
+  await mark(m); await hv.locator('button.re').focus(); await m.keyboard.press('Enter');
+  rec(OLD, {...OLDREC, files: 13}); await reread(m, () => elaia(m));
+  check(!await unmoved(m), 'news arrives while Zeus answers: the page shows it');
+  await reread(m, async () => release()); await m.unroute(/\/api\/throne\/recheck$/);
+  check(await on(m, '.live[data-repo="you/hermes"] button.re'), 'Check main again keeps the keyboard focus, also when news came meanwhile');
 
   const hrows = m.locator('section[aria-labelledby="t-hist"] > .hist .hrow'), older = m.locator('#t-older');
   const total = STATES.length + 1;   // All is what happened: the two waiting requests are not repeated there (0.7.0), nor the two repeat requests (0.8.3)
@@ -436,21 +463,54 @@ run(async b => {
   check(await rcAgain.count() === 0, 'an old request waits: no Install again until it is gone, as Zeus would refuse');
   await rc.close();
   // a card is never replaced under a finger, or while a click (a screen reader's, a switch's) has armed its Deploy
+  {
   const u = await page(b, 412, 915); await u.setExtraHTTPHeaders(WHO);
   await u.goto(BASE + 'throne'); const uc = u.locator(`.tablet[data-id="${FRESH}"]`); await uc.waitFor(); await mark(u);
   const recheck = () => u.locator('.live[data-repo="you/argus-ui"] button.re').evaluate(x => x.click());   // reads Zeus again, without the pointer
-  const files = n => { const f = path.join(D, 'queue', FRESH + '.json'); fs.writeFileSync(f, JSON.stringify({...JSON.parse(fs.readFileSync(f, 'utf8')), files: n})); };
+  const OTHER = '20261111-060000-argus-ui-4444444', uo = u.locator(`.tablet[data-id="${OTHER}"]`), deploy = uc.locator('button.go');
+  const edit = (id, more) => { const f = path.join(D, 'queue', id + '.json'); fs.writeFileSync(f, JSON.stringify({...JSON.parse(fs.readFileSync(f, 'utf8')), ...more})); };
+  const files = n => edit(OTHER, {files: n});     // news about another card
+  const yeses = () => calls().filter(c => c[0] === 'approve').length, yes0 = yeses();
   await u.evaluate(() => { const n = Date.now; Date.now = () => n() + 3 * 3600e3; }); await reread(u, recheck);
   check(await unmoved(u) && /expires in 45 h/.test(await uc.textContent()), 'three hours later: the times on the page moved on, and the page was not built again');
-  await uc.locator('button.go').evaluate(x => x.click()); files(13); await reread(u, recheck);
-  check(await unmoved(u) && await uc.locator('button.go').evaluate(x => x.classList.contains('hold-armed')), 'an armed Deploy is not replaced by news: the second click still counts');
-  await uc.locator('button.go:not(.hold-armed)').waitFor({timeout: 8000});
-  await uc.locator('button.more').scrollIntoViewIfNeeded(); await u.mouse.move(...await center(uc.locator('button.more'))); await u.mouse.down(); await reread(u, recheck);
-  check(await unmoved(u), 'nor is a button under a finger'); await u.mouse.up();
-  check(await uc.locator('button.more').getAttribute('aria-expanded') === 'true', 'the press still opens the notes');
-  await reread(u, recheck);
-  check(await says(uc, /13 files changed/) && await uc.locator('.notes').isVisible(), 'let go: the next look shows the news, with the notes still open');
+  // the clock the hold and the page count with, stopped or moved on by the test, so a slow machine changes nothing
+  await u.evaluate(() => { const now = performance.now.bind(performance); let stop = 0, plus = 0;
+    performance.now = () => (stop || now()) + plus; window.testClock = {stop() { stop = now(); }, go() { plus += stop - now(); stop = 0; }, on(ms) { plus += ms; }}; });
+  await u.route(/\/api\/throne\/recheck$/, r => r.fulfill({json: {ok: true, code: 0, msg: ''}}));   // from here on the look counts, not the fake's start
+  await deploy.evaluate(x => x.click()); files(13); await reread(u, recheck);
+  check(await unmoved(u) && await deploy.evaluate(x => x.classList.contains('hold-armed')), 'an armed Deploy is not replaced by news about another card: the second click still counts');
+  check(await says(uo, /13 files changed/), 'and that news shows by itself once the button is no longer armed');
+  // armed, and then its own request changes: the second click must not count
+  await mark(u); await deploy.evaluate(x => { window.oldDeploy = x; x.click(); }); edit(FRESH, {sha: '7'.repeat(40), files: 14}); await reread(u, recheck);
+  check(!await unmoved(u) && !await deploy.evaluate(x => x.classList.contains('hold-armed')) && /argus-ui 4\.37\.0 changed meanwhile, so nothing was sent/.test(await u.locator('#tstatus').textContent()),
+    'an armed Deploy whose own request changed is no longer armed, and the page says why');
+  await u.evaluate(() => window.oldDeploy.click()); await u.waitForTimeout(500);
+  check(yeses() === yes0, 'and the second click sends nothing');
+  // held (the clock stands still, so the 3 s cannot pass first), and then its own request changes
+  await deploy.focus(); await u.evaluate(() => window.testClock.stop()); await u.keyboard.down(' ');
+  const held = await deploy.evaluate(x => x.classList.contains('holding')); edit(FRESH, {files: 15}); await reread(u, recheck);
+  check(held && await u.locator('.hold.holding').count() === 0 && await says(uc, /15 files changed/), 'a hold ends when its own request changes, and the page shows the new one');
+  await u.evaluate(() => window.testClock.go()); await u.waitForTimeout(3300); await u.keyboard.up(' ');
+  check(yeses() === yes0, 'and keeping the key down sends nothing');
+  // the page still shows the old request (an open form holds the news back): the hold is not for that
+  await uo.locator('button.no').click(); edit(FRESH, {files: 16}); await reread(u, recheck);
+  check(/15 files changed/.test(await uc.textContent()), 'an open form holds the news back');
+  await deploy.focus(); await u.keyboard.down(' '); await says(u.locator('#tstatus'), /changed meanwhile, so nothing was sent/); await u.keyboard.up(' ');
+  check(yeses() === yes0 && await says(uc, /16 files changed/), 'a hold on a request that is not the one shown sends nothing, and the page shows what is true');
+  // a finger on a button: the press counts, also when news comes in the middle of it; a press that never ends stops nothing
+  const more = uc.locator('button.more'), press = async () => { await more.scrollIntoViewIfNeeded(); await u.mouse.move(...await center(more)); await u.mouse.down(); };
+  await mark(u); await press(); files(17); await reread(u, recheck);
+  check(await unmoved(u), 'a button under a finger is not replaced by news'); await u.mouse.up();
+  check(await more.getAttribute('aria-expanded') === 'true', 'so the press opens the notes');
+  check(await says(uo, /17 files changed/) && await uc.locator('.notes').isVisible(), 'let go: the news shows by itself, with the notes still open');
+  await mark(u); await press(); files(18); await reread(u, recheck); await u.evaluate(() => window.testClock.on(11000));
+  check(await says(uo, /18 files changed/), 'a press holds the news back for 10 seconds at most'); await u.mouse.up();
+  // Chromium keeps a summary :active when Tab leaves it while Space is down
+  await u.locator('#t-repeats').focus(); await u.keyboard.down(' '); await u.keyboard.press('Tab'); await u.keyboard.up(' ');
+  files(19); await reread(u, recheck);
+  check(/19 files changed/.test(await uo.textContent()), 'Space on Details, then Tab: the next look still shows the news');
   check(u.errors.length === 0, 'no page errors (redraws) ' + u.errors.join(' | '));
   await u.close();
+  }
   srv.close();
 });

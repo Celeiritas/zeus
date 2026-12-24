@@ -17,8 +17,9 @@ leafy.register('throne', (() => {
   const FILTERS = [['all', 'All'], ['waiting', 'Waiting'], ['expired', 'Expired'], ['failed', 'Failed']];
   const FAILED = ['failed', 'rolled-back', 'refused'];
   const NEWEST = 5;   // History shows the newest five rows; one control shows the rest
+  const PRESS = 10000;   // ms a press may hold back news: longer than a hold (3 s) or an armed button (5 s) lasts
   const LONG = 20;    // notes longer than this get a second Hide the notes at their end
-  let A = null, ROOT = null, S = null, filter = 'all', timer = 0, said = '', heard = '', drawn = '', askedOpen = false, olderOpen = false, repeatsOpen = false;
+  let A = null, ROOT = null, S = null, filter = 'all', timer = 0, said = '', heard = '', drawn = '', holds = [], late = 0, askedOpen = false, olderOpen = false, repeatsOpen = false;
   const openLogs = new Set(), openNotes = new Set(), openOther = new Set();   // what the reader unfolded stays unfolded across redraws
   const $ = (s, el = ROOT) => el.querySelector(s), $$ = (s, el = ROOT) => [...el.querySelectorAll(s)];
   const e = s => A.esc(String(s ?? ''));
@@ -195,7 +196,8 @@ leafy.register('throne', (() => {
   const facts = s => JSON.stringify({...s, at: 0});   // all but the moment Zeus was read, which is new every time
   function draw() {
     drawn = facts(S);
-    const focus = document.activeElement && ROOT.contains(document.activeElement) ? key(document.activeElement) : null;
+    const at = ROOT.contains(document.activeElement) ? document.activeElement : null, focus = at && key(at), sec = at && at.closest('section'), part = sec && sec.getAttribute('aria-labelledby');
+    late = 0;
     const hist = shown(), repeats = S.repeats, fresh = S.waiting.filter(r => !r.stale), olds = S.waiting.filter(r => r.stale);
     ROOT.innerHTML = `<div class="throne">
       <p class="tline" id="tstatus" role="status">${e(said || S.line)}</p>
@@ -218,10 +220,18 @@ leafy.register('throne', (() => {
         ${hist.length > NEWEST ? `<button type="button" class="older" id="t-older" aria-expanded="${olderOpen}">${olderOpen ? `Show only the newest ${NEWEST}` : `Show older (${hist.length - NEWEST})`}</button>` : ''}
         ${repeats.length ? `<details class="repeats"${repeatsOpen ? ' open' : ''}><summary id="t-repeats">Details: ${plural(repeats.length, 'repeat request')}</summary><ul class="hist">${repeats.map(row).join('')}</ul></details>` : ''}</section></div></div></div>`;
     wire();
-    if (focus) { const el = find(focus); if (el) el.focus(); }
+    if (at) settle(focus, part);
+  }
+  // the focus after a redraw: where it was; else, when Install ... again made a card, on that card's name; else on the
+  // heading of the section it was in. Never lost to the page's body.
+  function settle(focus, part) {
+    const same = focus && find(focus); if (same && !same.disabled) { same.focus(); if (document.activeElement === same) return; }
+    const r = focus && focus[1] === 'again' && S.waiting.find(x => x.repo === focus[0]);
+    const h = (r && find([r.id, r.stale ? 'H5' : 'H4'])) || (part && $('#' + CSS.escape(part))) || $('#t-wait');
+    h.tabIndex = -1; h.focus({preventScroll: !r});
   }
   // a redraw must keep keyboard focus: remember the button by its card and its class, find it again after
-  const key = el => { const li = el.closest('[data-id],[data-repo]'), b = el.closest('button,a,pre,input'); return li && li !== ROOT && ROOT.contains(li) && b ? [li.dataset.id || li.dataset.repo, b.className.split(' ')[0] || b.tagName] : el.dataset && el.dataset.f ? ['f', el.dataset.f] : el.id ? ['#', el.id] : null; };
+  const key = el => { const li = el.closest('[data-id],[data-repo]'), b = el.closest('button,a,pre,input,h4,h5'); return li && li !== ROOT && ROOT.contains(li) && b ? [li.dataset.id || li.dataset.repo, b.className.split(' ')[0] || b.tagName] : el.dataset && el.dataset.f ? ['f', el.dataset.f] : el.id ? ['#', el.id] : null; };
   const find = ([id, cls]) => id === 'f' ? $(`[data-f="${cls}"]`) : id === '#' ? $(`#${CSS.escape(cls)}`) : $$('[data-id],[data-repo]').filter(li => (li.dataset.id || li.dataset.repo) === id).map(li => li.querySelector(`.${CSS.escape(cls)}`) || li.querySelector(cls.toLowerCase())).find(Boolean);
 
   /* ---------- what the buttons do: each one asks Zeus and shows what he said ---------- */
@@ -240,19 +250,29 @@ leafy.register('throne', (() => {
   }
   // a button that asks Zeus and stays on the page: off until he has answered, then back, with the keyboard focus if it had it
   async function once(b, path, body, done) {
-    const had = document.activeElement === b; b.disabled = true;
+    const had = document.activeElement === b && key(b); b.disabled = true;
     await ask(path, body, done);
-    b.disabled = false; if (had && document.activeElement === document.body) b.focus();
+    b.disabled = false; if (had && document.activeElement === document.body) (find(had) || b).focus();   // news meanwhile: the button in its place
   }
+  // a hold is for what the card showed when it was drawn. When that has changed or is gone, nothing is sent: a hold or an
+  // armed button ends at the next look (load), and a finished one stops here and shows what is true now.
+  function hold(b, what, is, act) {
+    const was = is(), changed = () => is() !== was;
+    const ctl = A.holdConfirm(b, () => { if (!changed()) return act(); tell(what); setTimeout(draw, 0); return false; });
+    holds.push({changed, end() { if (!b.matches('.holding, .hold-armed')) return; if (ctl) ctl.cancel(); b.classList.remove('hold-armed'); tell(what); }});
+  }
+  const tell = what => report({ok: true}, `${what} changed meanwhile, so nothing was sent. Look at it again.`);
   function wire() {
+    holds = [];
     $$('.ask').forEach(li => {
       const r = S.asks.find(x => x.id === li.dataset.id); if (!r) return;
       $$('button.opt', li).forEach(b => b.onclick = () => {
-        const i = Number(b.dataset.i), opt = r.options[i - 1];
+        const i = Number(b.dataset.i), opt = r.options[i - 1], h = $('h4', li);
+        if (document.activeElement === b) { h.tabIndex = -1; h.focus({preventScroll: true}); }   // a disabled button would lose it
         $$('button.opt', li).forEach(x => { x.disabled = true; });
         b.setAttribute('aria-pressed', 'true');
         ask('answer', {id: r.id, index: i}, `Answered "${r.title}": ${opt}.`, li, x => { if (!still() && A.fx && A.fx.glint) A.fx.glint(x); })
-          .then(ok => { if (!ok) $$('button.opt', li).forEach(x => { x.disabled = false; x.removeAttribute('aria-pressed'); }); });
+          .then(ok => { if (!ok) $$('button.opt', li).forEach(x => { x.disabled = false; x.removeAttribute('aria-pressed'); }); if (!ok && document.activeElement === h) b.focus(); });
       });
     });
     const det = $('details.asked'); if (det) det.ontoggle = () => { askedOpen = det.open; };
@@ -260,7 +280,7 @@ leafy.register('throne', (() => {
     $$('.tablet').forEach(li => {
       const r = S.waiting.find(x => x.id === li.dataset.id); if (!r) return;
       const go = $('.go', li);   // a stale request has no Deploy: nothing on its card can send approve
-      if (go && !r.stale) A.holdConfirm(go, () => ask('approve', {id: r.id, sha: r.sha}, `Approved. Zeus is deploying ${name(r)} ${ver(r)}.`, li, x => A.fx.bolt(x)));
+      if (go && !r.stale) hold(go, `The request for ${name(r)} ${ver(r)}`, () => JSON.stringify(S.waiting.find(x => x.id === r.id)), () => ask('approve', {id: r.id, sha: r.sha}, `Approved. Zeus is deploying ${name(r)} ${ver(r)}.`, li, x => A.fx.bolt(x)));
       const more = $('.more', li), fold = $('.fold', li);
       more.onclick = () => { const open = fold.hidden; fold.hidden = !open; more.setAttribute('aria-expanded', String(open));
         const n = noteLines(r).length; more.textContent = open ? 'Hide the notes' : n ? `Read the notes (${plural(n, 'line')})` : 'More about this version';
@@ -279,7 +299,8 @@ leafy.register('throne', (() => {
       const ag = $('.again', li);
       if (ag) ag.onclick = () => once(ag, 'recheck', {repo: d.repo, again: true}, `${name(d)} ${ver(d.deployed)} now needs your yes.`);
       const b = $('.back', li); if (!b) return;
-      A.holdConfirm(b, () => ask('rollback', {repo: d.repo, sha: b.dataset.sha}, `Rolling ${name(d)} back to ${ver(d.previous)}.`, li, x => A.fx.bolt(x)));
+      hold(b, `What Zeus would put back for ${name(d)}`, () => { const n = S.deployed.find(x => x.repo === d.repo) || {}; return JSON.stringify([n.deployed, n.previous, S.deploying.some(x => x.repo === d.repo)]); },
+        () => ask('rollback', {repo: d.repo, sha: b.dataset.sha}, `Rolling ${name(d)} back to ${ver(d.previous)}.`, li, x => A.fx.bolt(x)));
     });
     $$('button.re').forEach(b => b.onclick = () => once(b, 'recheck', {repo: b.dataset.repo}, `Zeus checked main of ${b.dataset.repo.split('/').pop()}.`));
     $$('button.log').forEach(b => b.onclick = () => toggleLog(b.closest('.hrow'), b));
@@ -303,7 +324,6 @@ leafy.register('throne', (() => {
     const res = await A.get('');
     if (!ROOT || !ROOT.isConnected) return;
     if (!res.ok) { ROOT.innerHTML = `<div class="empty"><b>The Throne can't read Zeus right now.</b> Elaia's server didn't answer (${res.status || 'no answer'}). It tries again in 15 seconds.</div>`; return; }
-    const busy = $('.hold.holding, .hold.done, .hold.hold-armed, form.why:not([hidden]), button:not(.hold):active, summary:active');
     const was = S ? S.deploying.map(r => r.id) : [];
     const before = Object.fromEntries((S ? S.deploying : []).map(r => [r.id, (r.stages || []).map(s => s.state)]));   // each stage's state at the last look
     S = res.data;
@@ -312,8 +332,15 @@ leafy.register('throne', (() => {
       const st = (S.history.find(r => r.id === id) || {}).state;
       if (st && A.argus) A.argus.react(st === 'deployed' ? 'nod' : ['failed', 'rolled-back'].includes(st) ? 'wince' : 'rest');
     }
-    // built again only for news, so a card stays under the eye, the focus and the finger; never under a hold, a press or an open form
-    if (!busy && (facts(S) !== drawn || !$('.throne'))) draw(); else tick();
+    // built again only for news, so a card stays under the eye, the focus and the finger; not under an open form or a hold that
+    // Zeus is answering, and for PRESS ms not under a press. A hold ends first when what it is for has changed (hold()).
+    const news = facts(S) !== drawn || !$('.throne');
+    holds.filter(h => h.changed()).forEach(h => h.end());
+    const press = $('.hold.holding, .hold.hold-armed, button:not(.hold):active');
+    late = news && press ? late || performance.now() : 0;
+    const over = late && performance.now() - late >= PRESS;
+    const busy = $('.hold.done, form.why:not([hidden])') || (press && !over);
+    if (news && !busy) { if (over) holds.forEach(h => h.end()); draw(); } else tick();
     // a deploy you are watching moves on: the stage that just finished glints (Elaia 4.18, api.fx) and Argus glances at the one
     // running now for a moment (Elaia 4.20, api.argus.watch). Only for stages seen before, so opening the page mid-deploy stays still
     if (!busy) S.deploying.filter(r => r.id in before).forEach(r => (r.stages || []).forEach((s, k) => {
@@ -323,7 +350,7 @@ leafy.register('throne', (() => {
     }));
     const stage = S.deploying.map(r => `${name(r)} ${ver(r)}: ${((r.stages || []).find(s => s.state === 'now') || {}).name || 'starting'}`).join('; ');
     if (stage !== heard) { heard = stage; const live = $('#tstage'); if (live && stage) live.textContent = `Deploying ${stage}`; }   // stage changes only, not every line
-    if (S.deploying.length) timer = setTimeout(load, 2000);
+    if (S.deploying.length || late) timer = setTimeout(load, 2000);   // also soon after a press that held back news
   }
   return {
     async show(el, api) { A = api; ROOT = el; S = null; said = ''; await load(); },
