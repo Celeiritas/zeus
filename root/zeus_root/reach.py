@@ -15,6 +15,14 @@ before the move to reach/done/ neither loses the line nor lets a put-back follow
 finishes it (the line only if the log does not hold it yet; review S4). A waiting file stays in place while a
 put-back's undo runs, so a crash in the middle puts back again at the next tick (the pairs' undos are idempotent);
 it moves to reach/done/ once its lines are written.
+
+The reach file is on disk before the script starts (`armed`, Z3): a script that can cut the phone off may be cut off
+itself (a crash, a power cut) after it changed the network and before root noted anything. Only the start that holds
+lib/lock runs scripts, so whoever holds the lock and finds an armed file knows that its start died: the change may be
+half done, no check-in can keep it, and it is put back at once ("root stopped while it ran").
+
+A deadline is kept on two clocks: the wall clock, and the seconds since this boot, which nobody sets. Whichever passes
+first counts, so a wall clock that ran ahead when the wait began, and was set right since, no longer puts back late.
 """
 import contextlib
 import os
@@ -32,8 +40,10 @@ TIMER_TIMEOUT_S = 30
 # upgrade that changes them (boot and every runner start then stop on state.Broken): a change ships with a migration.
 DOC_SCHEMA = {"run": str, "action": str, "undo": str, "node_id": str, "login": str, "deadline": (int, float),
               "remind_at": (int, float), "game_wait_start": (int, float, type(None)), "pending": dict,
-              "final": (str, type(None))}
+              "final": (str, type(None)), "armed": bool, "boot_id": (str, type(None)),
+              "boot_deadline": (int, float, type(None))}
 FINALS = ("kept", "superseded")
+CRASHED = "root stopped while it ran"
 
 
 def _folder(ctx):
@@ -101,16 +111,48 @@ def _close(ctx, path, doc):
     _timer(ctx, "stop", doc["run"])
 
 
-def begin(ctx, run, entry, seen, pending_line):
-    """Start the wait for a run that just succeeded: the reach file, the timer, the result `waiting` with its deadline
-    and the reminder's time (deadline - 300 s). A timer that does not start writes a `watcher-failed` line: the wait
-    then ends at the next runner start or at boot."""
-    now = ctx.now()
+def _passed(ctx, doc):
+    """Has the wait's deadline passed, on either clock?"""
+    if ctx.now() >= doc["deadline"]:
+        return True
+    boot = ctx.boot()
+    return boot is not None and doc["boot_id"] == boot[0] and boot[1] >= doc["boot_deadline"]
+
+
+def _write_wait(ctx, run, entry, seen, pending_line, armed):
+    now, boot = ctx.now(), ctx.boot()
     doc = {"run": run, "action": entry.id, "undo": entry.undo, "node_id": seen["node_id"], "login": seen["login"],
            "deadline": now + REACH_S, "remind_at": now + REMIND_S, "game_wait_start": None, "pending": pending_line,
-           "final": None}
+           "final": None, "armed": armed, "boot_id": boot[0] if boot else None,
+           "boot_deadline": boot[1] + REACH_S if boot else None}
     logs.assert_no_ids(doc)
     _save(ctx, doc)
+    return doc
+
+
+def arm(ctx, run, entry, seen, pending_line):
+    """Before the script of an entry that can cut the phone off: the reach file (`armed`) and its timer, so the change is
+    put back even when this start dies while the script runs. pending_line is what the log will say then. A timer that
+    does not start is not told here: begin() tries again, and the next start and boot find the file anyway."""
+    _write_wait(ctx, run, entry, seen, pending_line, True)
+    _timer(ctx, "start", run)
+
+
+def disarm(ctx, run):
+    """The script ended and there is nothing to wait for (it stopped before the change, or its undo ran)."""
+    try:
+        os.unlink(_path(ctx, run))
+    except FileNotFoundError:
+        pass
+    state._fsync_dir(_folder(ctx))
+    _timer(ctx, "stop", run)
+
+
+def begin(ctx, run, entry, seen, pending_line):
+    """Start the wait for a run that just succeeded: the reach file (no longer armed), the timer, the result `waiting`
+    with its deadline and the reminder's time (deadline - 300 s). A timer that does not start writes a
+    `watcher-failed` line: the wait then ends at the next runner start or at boot."""
+    doc = _write_wait(ctx, run, entry, seen, pending_line, False)
     logs.write_result(ctx, run, action=entry.id, state="waiting", deadline=iso(ctx, doc["deadline"]),
                       remind_at=iso(ctx, doc["remind_at"]))
     if not _timer(ctx, "start", run):
@@ -147,25 +189,25 @@ def _finish(ctx, path, doc, final, loaded):
 
 def check_in(ctx, rec, loaded=None):
     """A check-in record (D3): True when its run waits, its deadline has not passed, and seen.node_id and seen.login
-    are the approver's; the run's line is written with reach `kept`, the result says done, the wait ends. False for
+    are the approver's (never for an armed file, whose script did not end); the run's line is written with reach `kept`, the result says done, the wait ends. False for
     anything else (the runner logs it as garbage); the run still waits, and a late one is put back (review N1). A wait
     a crash left half finished is finished as its file says."""
     path = _path(ctx, rec["run"])
     doc = _load(path)
     if doc is None or rec["seen"]["node_id"] != doc["node_id"] or rec["seen"]["login"] != doc["login"]:
         return False
-    if doc["final"] is None and ctx.now() >= doc["deadline"]:
+    if doc["final"] is None and (doc["armed"] or _passed(ctx, doc)):
         return False
     _finish(ctx, path, doc, "kept", loaded)
     return doc["final"] in (None, "kept")
 
 
-def supersede(ctx, entry, loaded):
-    """After a done run of `entry`: a waiting check of its pair, or of the same action, is superseded (S10), so a
+def supersede(ctx, entry, loaded, run=None):
+    """After a done run of `entry` (`run`, whose own armed file is left alone): a waiting check of its pair, or of the same action, is superseded (S10), so a
     put-back never undoes a newer run and at most one check waits per pair."""
     names = {entry.id, entry.undo} - {None}
     for path, doc in waiting(ctx):
-        if doc["action"] in names:
+        if doc["action"] in names and doc["run"] != run:
             _finish(ctx, path, doc, "superseded", loaded)
 
 
@@ -180,29 +222,30 @@ def _game_minutes(loaded):
 
 def _handle(ctx, path, doc, loaded, after_restart):
     """One waiting check at this moment: a file that says final is finished (never put back); otherwise nothing
-    before the deadline; after it, put back, except while a game runs (the undo has game_check) for at most
+    before the deadline (an armed file has none: its start died); after it, put back, except while a game runs (the undo has game_check) for at most
     reach_game_max_s from the first time one was seen running. True when a put-back ran."""
     if doc["final"] is not None:
         _finish(ctx, path, doc, doc["final"], loaded)
         return False
     now = ctx.now()
-    if now < doc["deadline"]:
+    if not doc["armed"] and not _passed(ctx, doc):
         return False
     if after_restart:
-        put_back(ctx, path, doc, loaded, "no check-in, after a restart")
+        put_back(ctx, path, doc, loaded, CRASHED if doc["armed"] else "no check-in, after a restart")
         return True
     undo = loaded.actions.get(doc["undo"])
     if undo is not None and undo.game_check and loaded.cfg.reach_game_max_s > 0:
         if games.running(ctx, loaded.cfg.games) is not None:
             started = doc["game_wait_start"]
-            if started is None:
+            if started is None or started > now:      # later than now: the wall clock was set back; count again
                 started = now
                 _save(ctx, dict(doc, game_wait_start=now))
             if now - started < loaded.cfg.reach_game_max_s:
                 return False
-            put_back(ctx, path, doc, loaded, "no check-in, after %d minutes of game" % _game_minutes(loaded))
+            put_back(ctx, path, doc, loaded, CRASHED if doc["armed"]
+                     else "no check-in, after %d minutes of game" % _game_minutes(loaded))
             return True
-    put_back(ctx, path, doc, loaded, "no check-in")
+    put_back(ctx, path, doc, loaded, CRASHED if doc["armed"] else "no check-in")
     return True
 
 
@@ -231,7 +274,8 @@ def put_back(ctx, path, doc, loaded, reason):
     if out is not None:
         line.update({"exit": out.exit, "secs": out.secs, "staged": out.staged, "timed_out": out.timed_out})
     logs.append_run(ctx, line)
-    why = "your phone did not check in" + ("" if reason == "no check-in" else " (%s)" % reason[len("no check-in, "):])
+    why = (CRASHED if reason == CRASHED else "your phone did not check in"
+           + ("" if reason == "no check-in" else " (%s)" % reason[len("no check-in, "):]))
     if ok:
         logs.write_result(ctx, run, state="undone", deadline=None, remind_at=None, undo_ran=True, undo_ok=True,
                           sentence="%s was put back: %s." % (title, why))
@@ -280,7 +324,7 @@ def tick(ctx, run):
         if doc is None:
             _timer(ctx, "stop", run)
             return 0
-        if doc["final"] is None and ctx.now() < doc["deadline"]:
+        if doc["final"] is None and not doc["armed"] and not _passed(ctx, doc):
             return 0
         loaded, problem = runner.load_or_problem(ctx)
         if doc["final"] is None and problem is not None:
@@ -328,6 +372,6 @@ def boot(ctx):
                            "until they are fixed" % problem, None)
             return 1
         for path, doc in waiting(ctx):
-            if doc["final"] is not None or ctx.now() >= doc["deadline"]:
+            if doc["final"] is not None or doc["armed"] or _passed(ctx, doc):
                 _handle(ctx, path, doc, loaded, True)
     return 0

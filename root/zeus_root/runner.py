@@ -575,9 +575,15 @@ def _run(s, rec, run, entry, v):
     state.note_run(ctx, entry.id)
     logs.write_result(ctx, run, action=entry.id, state="running")
     line = _line(s, rec, run, v)
+    armed = entry.can_cut_you_off
+    if armed:                         # on disk before the script starts: this start may die with the network cut
+        reach.arm(ctx, run, entry, rec["seen"], dict(line, outcome="failed", crashed=True,
+                                                     started=iso(ctx, ctx.now())))
     try:
         out = run_entry(ctx, entry, run, ctx.script_limit_s, log_path(ctx, run))
     except Refusal as r:              # the script changed between the check and the run: nothing ran
+        if armed:
+            reach.disarm(ctx, run)
         line.update({"outcome": "refused", "reason": r.reason, "class": r.cls})
         logs.append_run(ctx, line)
         logs.write_result(ctx, run, state="stopped", sentence=r.sentence)
@@ -586,7 +592,7 @@ def _run(s, rec, run, entry, v):
     line.update({"exit": out.exit, "secs": out.secs, "staged": out.staged, "timed_out": out.timed_out,
                  "undo_ran": False})
     if out.exit == 0 and not out.timed_out:
-        reach.supersede(ctx, entry, s.loaded)
+        reach.supersede(ctx, entry, s.loaded, run)
         line["outcome"] = "done"
         if entry.can_cut_you_off:
             reach.begin(ctx, run, entry, rec["seen"], dict(line, started=iso(ctx, ctx.now())))
@@ -595,6 +601,8 @@ def _run(s, rec, run, entry, v):
         logs.write_result(ctx, run, state="done")
         return
     if not out.staged:
+        if armed:                     # first: nothing changed, so a crash from here on has nothing to put back
+            reach.disarm(ctx, run)
         line["outcome"] = "stopped"
         logs.append_run(ctx, line)
         logs.write_result(ctx, run, state="stopped", sentence=sentence("stopped", entry.title))
@@ -614,6 +622,8 @@ def _run(s, rec, run, entry, v):
     logs.append_run(ctx, line)
     logs.write_result(ctx, run, state="failed", undo_ran=undo_ran, undo_ok=undo_ok,
                       sentence=sentence("failed-undone" if undo_ok else "failed-undo-failed", entry.title))
+    if armed:                         # last: a crash before this runs the undo once more, which changes nothing
+        reach.disarm(ctx, run)
     if not undo_ok:
         logs.attention(ctx, "undo-failed", sentence("undo-failed", entry.title), run)
 

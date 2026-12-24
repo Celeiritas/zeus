@@ -7,10 +7,14 @@ zeus-root-reach@<run>.service and zeus-root-boot.service. Before anything else i
 from constants (Ctx.system()). Tests pass their own Ctx and keep their environment.
 
 Exit codes: 0 done (a refusal is an answer, not an error) · 1 failed (not root, not installed, a state file that does
-not read back, root's own files broken for a tick or boot, lib/lock held elsewhere at boot) · 2 usage.
+not read back, root's own files broken for a tick or boot, lib/lock held elsewhere at boot) · 2 usage. A `run` that
+failed waits ctx.fail_pause_s first: its path unit starts it again at once while the inbox is not empty, and that unit
+has no start limit (one would stop every root action until somebody restarts it), so the pause is what keeps a start
+that fails every time from spinning.
 """
 import os
 import sys
+import time
 
 from . import __version__, logs
 from .ctx import COMMAND_PATH, Ctx
@@ -58,4 +62,6 @@ def main(argv, ctx=None):
         return reach.boot(ctx)
     except Exception as e:     # the unit fails, and Elaia's watch shows it; the message never quotes a record
         _say("%s failed: %s: %s" % (cmd, type(e).__name__, e))
+        if cmd == "run" and ctx.fail_pause_s:
+            time.sleep(ctx.fail_pause_s)
         return 1

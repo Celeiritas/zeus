@@ -47,6 +47,8 @@ class Ctx:
     script_limit_s: float = 120
     undo_limit_s: float = 120
     lock_wait_s: float = 30
+    boot: Callable[[], Optional[tuple]] = lambda: None   # (boot id, seconds since that boot), or None: not known
+    fail_pause_s: float = 0                # `run` waits this long before it answers "failed" (cli.py)
 
     @classmethod
     def system(cls):
@@ -63,7 +65,7 @@ class Ctx:
         return cls(etc=Path("/etc/zeus-root"), run=Path("/run/zeus-root"), lib=Path("/var/lib/zeus-root"),
                    log=Path("/var/log/zeus-root"), libexec=Path("/usr/local/libexec/zeus-root"), proc=Path("/proc"),
                    root_uid=0, gate_uid=gate_uid, gate_gid=gate_gid, now=time.time, tz=server_zone(),
-                   cmd=run_command, ask=ask_terminal)
+                   cmd=run_command, ask=ask_terminal, boot=boot_clock, fail_pause_s=10)
 
 
 def server_zone(path=LOCALTIME):
@@ -103,6 +105,17 @@ class _NoReadPastEnd(io.BytesIO):
         if n is not None and n >= 0 and len(b) < n:
             raise EOFError("the zone file ends early")
         return b
+
+
+def boot_clock(path="/proc/sys/kernel/random/boot_id"):
+    """(this boot's id, seconds since it began, sleep included): a clock nobody sets, so a correction of the wall clock
+    cannot move a deadline taken from it. None when it cannot be read."""
+    try:
+        with open(path, encoding="ascii") as f:
+            name = f.read(64).strip()
+        return (name, time.clock_gettime(time.CLOCK_BOOTTIME)) if name else None
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def _text(b):
