@@ -1,9 +1,9 @@
 """zeus-root enroll: registering the phone's keys, at the terminal of {{PC}} (design §16.11, contract §8c).
 
 A key carries no maker's proof, so what locks a sitting is: the page comes from root's own folder; the pairing code is
-shown only in this terminal; every key signs this sitting's random bytes; the owner says yes to the device, and to five
-words the phone shows. Everything in enrol/ was written by the gate and is treated as hostile, like the inbox. Nothing
-is written to keys.json, owners.json or labels.json before both yeses.
+shown only in this terminal; every key signs this sitting's random bytes; the owner says yes to the device, and types
+the five words the phone shows. Everything in enrol/ was written by the gate and is treated as hostile, like the inbox. Nothing
+is written to keys.json, owners.json or labels.json before both answers.
 
 lib/lock is held only while root reads the folder or writes its files, never while it waits for the phone or the
 owner: a put-back that comes due meanwhile runs on time. lib/enroll-lock keeps two sittings apart.
@@ -29,6 +29,7 @@ SOME = 25                                     # entries of enrol/ looked at in o
 PER_DEVICE, IN_ALL = 5, 15                    # the gate counts too, but root does not take its word
 WINDOW_FILE = "enrol-window.json"
 ENROLL_LOCK = "enroll-lock"
+WORD_TRIES = 3
 SUBMISSION = {"type": str, "sitting": str, "code": str, "label": str, "keys": list, "seen": dict}
 KEY = {"action": str, "credentialId": str, "publicKey": str, "alg": int, "clientDataJSON": str,
        "authenticatorData": str}
@@ -227,6 +228,18 @@ def _yes(ctx, question):
     return ctx.ask(question + " Type yes: ").strip().lower() == "yes"
 
 
+def _typed(ctx, check, say):
+    """The words of the phone, typed here. This terminal never shows root's own, so nobody can agree without looking at
+    the phone. Three tries, for slips; capitals, commas and extra spaces do not matter."""
+    for left in reversed(range(WORD_TRIES)):
+        got = ctx.ask("Type the five words the phone shows, in their order: ")
+        if got.lower().replace(",", " ").split() == check:
+            return True
+        if left:
+            say("These are not the words. Look at the phone and type them again.")
+    return False
+
+
 def enroll(ctx, wanted, say):
     """`zeus-root enroll [<action> ...]`: one key for every action of the list, or for the ones named. Returns 0 when
     they are registered; raises NoSitting, ctx.NoTerminal or state.Busy otherwise, with nothing written."""
@@ -283,9 +296,9 @@ def _confirm(ctx, got, sitting, loaded, say):
     if not _yes(ctx, "Is this your phone, your login and %s %s?" % ("this" if len(got.keys) == 1 else "these", many)):
         raise NoSitting("you did not say yes")
     check = words.check_words(sitting, got.rows)
-    say("\n    %s\n" % "  ".join(check))
-    if not _yes(ctx, "Does the phone show exactly these words?"):
-        raise NoSitting("you did not say yes. If the phone showed other words, do not try again before you know why")
+    if not _typed(ctx, check, say):
+        raise NoSitting("the words did not match. If you typed what the phone shows, a key was changed on its way: do not try "
+                        "again before you know why")
     _write(ctx, got, " ".join(check), loaded)
     old = [k for k in loaded.keys.values() if k.revoked is None and k.action in {g.action for g in got.keys}]
     say("Registered. Now run the Self-test on the phone, and its check of every key.")
@@ -296,7 +309,7 @@ def _confirm(ctx, got, sitting, loaded, say):
 
 
 def _write(ctx, got, check, before):
-    """Both yeses are in: look at everything once more, then write. The files may have changed while the owner read."""
+    """Both answers are in: look at everything once more, then write. The files may have changed while the owner read."""
     with state.lock(ctx):
         now = _loaded(ctx)
         if now.cfg != before.cfg or any(k.action not in now.actions for k in got.keys):

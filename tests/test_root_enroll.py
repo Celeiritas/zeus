@@ -56,7 +56,8 @@ class Desk:
         self.asked.append(prompt)
         if not self.answers:
             raise NoTerminal("no terminal")
-        return self.answers.pop(0)
+        answer = self.answers.pop(0)
+        return answer() if callable(answer) else answer
 
     def say(self, text):
         self.said.append(text)
@@ -89,9 +90,9 @@ class EnrollCase(unittest.TestCase):
         self.phone = NewPhone(self.cfg)
         self.actions = sorted(config.load_actions(self.ctx)[0])
 
-    def sitting(self, *steps, answers=("", "yes", "yes"), wanted=()):
+    def sitting(self, *steps, answers=None, wanted=()):
         """Run enroll; each step is called once, in turn, while root waits for the phone. Returns the exit or NoSitting."""
-        self.desk, steps = Desk(answers), list(steps)
+        self.desk, steps = Desk(("", "yes", self.typed) if answers is None else answers), list(steps)
         self.ctx.ask = self.desk.ask
 
         def sleep(seconds):
@@ -124,6 +125,10 @@ class EnrollCase(unittest.TestCase):
     def phone_words(self):
         """The five words as the page makes them: from its keys and the user handles the gate gave it."""
         return words.check_words(self.body["sitting"], [dict(k, userId=self.users[k["action"]]) for k in self.body["keys"]])
+
+    def typed(self):
+        """The owner reads them on the phone and types them."""
+        return " ".join(self.phone_words())
 
     def nothing_written(self):
         self.assertEqual((config.load_keys(self.ctx), config.load_owners(self.ctx)), ({}, []))
@@ -184,16 +189,42 @@ class SittingTest(EnrollCase):
                      "in the phone's password manager"):
             self.assertIn(text, self.desk.text)
         self.assertIn("these %d keys" % len(self.actions), self.desk.asked[1])
-        self.assertIn("exactly these words", self.desk.asked[2])
-        self.assertIn("  ".join(self.phone_words()), self.desk.text)
+        self.assertIn("Type the five words the phone shows", self.desk.asked[2])
+        shown = " ".join((self.desk.text + " ".join(self.desk.asked)).split())
+        for two in zip(self.phone_words(), self.phone_words()[1:]):   # else they could be copied without a look at the phone
+            self.assertNotIn(" ".join(two), shown)
         self.assertIn("(nTEST1CNTRL)", self.desk.text)
 
     def test_only_a_typed_yes_counts(self):
-        for answers in (("", "no"), ("", ""), ("", "y"), ("", "yes", "no"), ("", "yes", ""), ("", "yes", "yes please")):
+        for answers in (("", "no"), ("", ""), ("", "y"), ("", "yes please")):
             with self.subTest(answers=answers):
                 self.setUp()
                 self.assertIn("did not say yes", self.sitting(self.submit(), answers=answers))
                 self.nothing_written()
+
+    def test_the_words_are_typed_never_waved_through(self):
+        def swapped():
+            w = self.phone_words()
+            return " ".join([w[1], w[0]] + w[2:])
+        for wrong in ("yes", "", swapped, lambda: " ".join(self.phone_words()[:4]), lambda: self.typed() + " abandon"):
+            with self.subTest(wrong=wrong):
+                self.setUp()
+                self.assertIn("did not match", self.sitting(self.submit(), answers=("", "yes", wrong, wrong, wrong, self.typed)))
+                self.assertEqual((len(self.desk.asked), len(self.desk.answers)), (5, 1))       # three tries, no fourth
+                self.nothing_written()
+
+    def test_a_slip_can_be_typed_again(self):
+        self.assertEqual(self.sitting(self.submit(), answers=(
+            "", "yes", "yes", "abandon ability able about above", lambda: "  " + self.typed().upper().replace(" ", ",  ") + " ")), 0)
+        self.assertEqual({k.words for k in config.load_keys(self.ctx).values()}, {self.typed()})
+
+    def test_a_key_changed_on_the_way_does_not_match(self):
+        """What the page made and what root got differ: the words of the phone are not root's."""
+        def phone():
+            self.body["keys"][0]["credentialId"] = canon.b64u_encode(b"x" * 32)      # what the phone really made
+            return self.typed()
+        self.assertIn("did not match", self.sitting(self.submit(), answers=("", "yes", phone, phone, phone)))
+        self.nothing_written()
 
     def test_no_terminal(self):
         """A pipe, a timer or a session without a terminal cannot even open the window."""
@@ -254,8 +285,8 @@ class SittingTest(EnrollCase):
             with state.lock(self.ctx):
                 pass
         self.assertEqual(self.sitting(free, self.submit()), 0)
-        with mock.patch.object(Desk, "ask", lambda desk, prompt: (free(), desk.asked.append(prompt),
-                                                                  desk.answers.pop(0))[2]):
+        real = Desk.ask
+        with mock.patch.object(Desk, "ask", lambda desk, prompt: (free(), real(desk, prompt))[1]):
             self.assertEqual(self.sitting(self.submit()), 0)
 
 
@@ -367,7 +398,7 @@ class RefusedTest(EnrollCase):
                 self.nothing_written()
 
     def test_what_changed_while_the_owner_read(self):
-        """Both yeses are in, and root looks once more before it writes."""
+        """The yes and the words are in, and root looks once more before it writes."""
         self.sitting(self.submit(), wanted=["self-test"])
         first = next(iter(config.load_keys(self.ctx)))
 
@@ -375,7 +406,7 @@ class RefusedTest(EnrollCase):
             real = Desk.ask
 
             def ask(desk, prompt):
-                if "exactly these words" in prompt:
+                if "Type the five words" in prompt:
                     change()
                 return real(desk, prompt)
             with mock.patch.object(Desk, "ask", ask):
@@ -445,7 +476,7 @@ class RefusedTest(EnrollCase):
         self.cleaned_up()
 
     def test_serve_or_the_files_changed(self):
-        """Before the window opens, and again after both yeses: an operator could put another page at the address."""
+        """Before the window opens, and again after both answers: an operator could put another page at the address."""
         good = dict(self.ctx.cmd.answers)
         serve_ok(self.ctx, self.cfg, operator="user")
         self.assertIn("operator", self.sitting())
