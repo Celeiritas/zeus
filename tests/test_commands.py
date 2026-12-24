@@ -107,6 +107,24 @@ class CommandsTest(unittest.TestCase):
         self.assertEqual((rec["state"], rec["sha"], rec["version"]), ("pending", sha, "4.9.0"))
         self.assertEqual([r["id"] for r in self.store.pending()], [rec["id"]])
 
+    def test_install_again_never_replaces_another_waiting_request(self):
+        """A request made with `again` can be older than the one that waits: only the owner closes that one."""
+        old = self.remote.commit("4.9.0")
+        (self.data / "state").mkdir(parents=True, exist_ok=True)
+        (self.data / "state" / "you--app.json").write_text(json.dumps({"deployed": {"sha": old, "version": "4.9.0"}}))
+        self.remote.commit("4.10.0")
+        newer = self.request()
+        for state in queue.WAITING:
+            self.store.write(dict(newer, state=state))
+            self.out = []
+            self.assertIsNone(commands.request(self.store, self.cfg, "you/app", now=NOW, out=self.out.append, again=True))
+            self.assertEqual(self.out, ["zeus request: app 4.10.0 is waiting for your yes; answer that first."])
+            self.assertEqual([r["id"] for r in self.store.pending(queue.WAITING)], [newer["id"]])
+        self.assertEqual(self.store.history(), [], "nothing was replaced and no record was made")
+        rec = commands.request(self.store, self.cfg, "you/app", now=NOW + timedelta(days=8), again=True)
+        self.assertEqual((rec["state"], rec["sha"]), ("pending", old), "an expired request waits for nothing")
+        self.assertEqual(self.store.read(newer["id"])["state"], "expired")
+
     def test_install_again_needs_something_installed(self):
         self.remote.commit("4.9.0")
         self.assertIsNone(commands.request(self.store, self.cfg, "you/app", now=NOW, out=self.out.append, again=True))

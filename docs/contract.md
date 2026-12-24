@@ -20,7 +20,7 @@ What crosses Zeus's borders: the message Hermes drops, the record Zeus keeps, th
 
 Any file that is not valid JSON, not an object, or larger than 64 KB is refused too. **Every file leaves `requests/`**, whatever happens; a refusal is a record in `queue/.done/` with the reason.
 
-`zeus request <repo>` makes the same message itself for the current `main`: `subject` from the commit, `version` from its `VERSION` file, `changelog` from the first section of its `CHANGELOG.md` (10 lines at most), `checks` = `none`, `previous` = what `state/` says is deployed. With `--again` it does the same for the commit Zeus deployed last, whatever `main` is by now, so that one can be installed once more; the request still waits for a yes like any other.
+`zeus request <repo>` makes the same message itself for the current `main`: `subject` from the commit, `version` from its `VERSION` file, `changelog` from the first section of its `CHANGELOG.md` (10 lines at most), `checks` = `none`, `previous` = what `state/` says is deployed. With `--again` it does the same for the commit Zeus deployed last, whatever `main` is by now, so that one can be installed once more; the request still waits for a yes like any other. That commit can be older than one that waits already, so while a request for another commit of the repository waits, `--again` makes no record and names the one that waits.
 
 **A request for what is already installed asks nobody.** When the commit is the one Zeus deployed last (`state/`, §4a) and the program's `health.http` address answers with that version, the record is `refused` with the reason `already installed` (`--again` skips this check). In every other case Zeus asks: another commit with the same version, a program that does not answer or answers another version, or a repository without a `health.http` address.
 
@@ -144,7 +144,7 @@ It makes a request for the current `main` (or takes the one already waiting for 
 | Command | 0 | 1 | 2 |
 |---|---|---|---|
 | `zeus queue` | every request handled | `repos.json` broken (requests refused, folder still emptied) | — |
-| `zeus request <repo> [--again]` | a pending record was made | refused or nothing fetched (unknown repository, fetch failed, not on main, already installed; with `--again`, nothing deployed yet) | usage |
+| `zeus request <repo> [--again]` | a pending record was made | refused or nothing fetched (unknown repository, fetch failed, not on main, already installed; with `--again`, nothing deployed yet or another request waits) | usage |
 | `zeus decline <id> --reason <word>` | declined | no such request, not pending, log not writable | bad reason word |
 | `zeus approve <id> --sha <sha> --user <login> --ip <addr>` (Throne) or `zeus approve <id>` (ssh) | approved, logged, deploy started | refused (no identity, `--user` over ssh, not pending, expired, wrong sha, no longer on main, not typed yes, Janus refused), held (Janus failed), or approved but the deploy did not start | usage |
 | `zeus deploy <repo>` (ssh) | requested, approved, deploy started | as `request` and `approve` | usage |

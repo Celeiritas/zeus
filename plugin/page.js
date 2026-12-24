@@ -157,7 +157,7 @@ leafy.register('throne', (() => {
     const who = l && l.approval && l.approval.user ? `, approved${by(l.approval)}` : '';
     const back = p ? `<div class="act"><button type="button" class="back" data-sha="${e(p.sha)}" aria-describedby="rb-${id}">Roll back to ${e(ver(p))}</button>
         <p class="meta" id="rb-${id}">Zeus puts ${e(ver(p))} back in place of ${e(run || ver(l || {}))}, then checks that it works.</p></div>` : '';
-    const again = d.drift === 'same' && !staged(d) && !busy && !S.waiting.some(r => r.repo === d.repo && !r.stale);
+    const again = run && l && run === l.version && !staged(d) && !busy && !S.waiting.some(r => r.repo === d.repo);   // as installed() in zeus/deploy.py; it never replaces a waiting request
     return `<li class="live" data-repo="${e(d.repo)}">
       <h4>${k}</h4>
       ${run ? `<p class="now">Runs now: <b>${e(run)}</b></p>` : l ? `<p class="now">Last deployed by Zeus: <b>${e(ver(l))}</b></p>` : ''}

@@ -35,8 +35,9 @@ def changelog_lines(text):
 
 def request(store, cfg, repo_key, now=None, out=None, again=False):
     """A record for the current main of an allowlisted repository, through the same admission as a Hermes message;
-    with again, for the commit Zeus deployed last, so it can be installed once more. Returns the record, or None when
-    there is none (unknown repository, broken config, a failed fetch, nothing to install again)."""
+    with again, for the commit Zeus deployed last, so it can be installed once more. That one can be older than a request
+    that waits, so it never replaces one. Returns the record, or None when there is none (unknown repository, broken
+    config, a failed fetch, nothing to install again, another request waits)."""
     now = now or queue.now_local()
     out = out or (lambda s: None)
     if cfg is None or repo_key not in cfg.repos:
@@ -47,6 +48,7 @@ def request(store, cfg, repo_key, now=None, out=None, again=False):
         out("zeus request: " + queue.STAGED_ONLY % repo_key + ".")
         return None
     store.make_folders()
+    queue.expire(store, now)
     fetch = queue.Fetch(store, repo)
     if not fetch.run():
         out("zeus request: " + fetch.error)
@@ -58,6 +60,11 @@ def request(store, cfg, repo_key, now=None, out=None, again=False):
         if not sha:
             out("zeus request: Zeus has not deployed %s yet; there is nothing to install again." % repo_key)
             return None
+        for waiting in store.pending(queue.WAITING):
+            if waiting["repo"] == repo_key and waiting["sha"] != sha:
+                out("zeus request: %s %s is waiting for your yes; answer that first."
+                    % (repo_key.split("/")[-1], waiting["version"] or waiting["sha"][:7]))
+                return None
     else:
         code, sha, err = queue.git(["rev-parse", "refs/remotes/origin/" + config.BRANCH], cwd=fetch.where)
         sha = sha.strip()

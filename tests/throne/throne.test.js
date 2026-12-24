@@ -387,5 +387,19 @@ run(async b => {
   if (process.env.SHOTS) { await rblv.scrollIntoViewIfNeeded(); await rb.screenshot({path: path.join(process.env.SHOTS, 'rolling-back-412x915.png')}); }
   await rb.close();
   fs.unlinkSync(path.join(D, 'queue', '.done', '20261111-080000-argus-ui-6666666.json'));
+  // Install ... again goes by the same rule as Zeus: the version text he deployed is the one that answers, and nothing else waits
+  fs.writeFileSync(process.env.ZEUS_CONFIG, JSON.stringify({version: 1, repos: {'you/argus-ui': {health: {http: at('4.36.0')}}, 'you/hermes': {health: {http: at('1.0.0-rc1')}}}}));
+  fs.writeFileSync(path.join(D, 'state', 'you--hermes.json'), JSON.stringify({repo: 'you/hermes', deployed: {sha: 'd'.repeat(40), version: '1.0.0-rc1', at: iso(-1)}}));
+  fs.unlinkSync(path.join(D, 'queue', '20261111-060001-hermes-ddddddd.json'));
+  const rc = await page(b, 412, 915); await rc.setExtraHTTPHeaders(WHO);
+  const rcAgain = rc.locator('.live[data-repo="you/hermes"] button.again');
+  await rc.goto(BASE + 'throne'); await rc.locator('.live').first().waitFor();
+  check(await rcAgain.count() === 1 && await rcAgain.textContent() === 'Install 1.0.0-rc1 again', 'a version that is not only numbers can be installed again too');
+  fs.writeFileSync(path.join(D, 'state', 'you--hermes.json'), JSON.stringify({repo: 'you/hermes', deployed: {sha: 'd'.repeat(40), version: '0.9.0', at: iso(-1)}}));
+  fs.writeFileSync(process.env.ZEUS_CONFIG, JSON.stringify({version: 1, repos: {'you/argus-ui': {health: {http: at('4.36.0')}}, 'you/hermes': {health: {http: at('0.9.0')}}}}));
+  rec('20261111-090000-hermes-eeeeeee', {repo: 'you/hermes', sha: 'e'.repeat(40), version: '0.8.0'});
+  await rc.goto(BASE + 'throne'); await rc.locator('.tablet[data-id="20261111-090000-hermes-eeeeeee"].old').waitFor();
+  check(await rcAgain.count() === 0, 'an old request waits: no Install again until it is gone, as Zeus would refuse');
+  await rc.close();
   srv.close();
 });
