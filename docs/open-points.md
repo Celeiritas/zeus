@@ -12,6 +12,9 @@ Small faults and limits that reviews found and that can wait. None of them insta
 ## After a deploy was cut off
 - **A deploy killed right after it wrote what is live** shows as failed in the history, while the same commit is listed as deployed.
 - **A deploy that was cut off** raises no alert for Argus and leaves no signed line in the deploys log. The history shows it.
+- **Within 2 minutes of a yes whose run was killed,** a new request for that commit is still refused as already deploying.
+- **A deploy by 0.8.2 that runs during the update to 0.8.3** shows as cut off after 2 minutes, and may cause a card nobody needs.
+- **After going back to 0.8.2,** an older copy of a record that a kill left behind may count again (read in the code, not tried).
 
 ## Tests
 - **One test needs a machine that is not busy:** `test_a_timeout_and_a_health_failure_also_roll_back` gives a restore one second. It failed now and then on a loaded PC, before and after 0.8.3.

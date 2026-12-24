@@ -11,7 +11,7 @@ import time
 from datetime import timedelta
 from unittest import mock
 
-from zeus import approve, commands, deploy, log, queue, rollback
+from zeus import approve, commands, deploy, log, queue, rollback, verify
 from tests.test_approve import IP, USER
 from tests.test_deploy import DeployBase
 from tests.test_queue import NOW, git
@@ -258,6 +258,37 @@ class RollbackTest(DeployBase):
         with mock.patch.object(deploy, "approved_in_log", lambda s, r: self.no(r["id"]) == 0 and real(s, r)):
             self.assertEqual(self.deploy(rec["id"]), 0)
         self.assertEqual((self.store.read(rec["id"])["state"], self.marker.exists()), ("declined", False))
+
+    def test_a_kill_in_the_middle_of_a_no_never_installs(self):
+        """Killed at each write of the no, whichever comes first: a signed no and an installed commit never go together, and
+        a no without its signed line is named by verify-log."""
+        for n, step in enumerate(("before", "between")):
+            sha, rec = self.approved("4.9.%d" % n)
+            write, add, done = queue.Store.write, log.add, []
+
+            def killing(real):
+                def f(*args, **kw):
+                    if len(done) == n:
+                        raise SystemExit("killed")
+                    done.append(real)
+                    return real(*args, **kw)
+                return f
+            with mock.patch.object(queue.Store, "write", killing(write)), mock.patch.object(log, "add", killing(add)), \
+                    self.assertRaises(SystemExit):
+                self.no(rec["id"])
+            signed = [e["action"] for _, _, e in log.entries(self.store) if e["id"] == rec["id"]]
+            self.assertEqual(self.deploy(rec["id"]), 0, self.out)
+            installed = self.marker.exists() and self.marker.read_text().split()[0] == sha
+            self.assertEqual((signed, installed), (["deploy"], step == "before"), step)
+            missing = [(p.name, why) for p, _, _, why in verify.unsigned(self.store)]
+            self.assertEqual(missing, [] if step == "before" else [(rec["id"] + ".json", "declined, but its signed line is not in the log")])
+
+    def test_a_no_that_cannot_be_logged_still_holds_and_says_so(self):
+        sha, rec = self.approved()
+        with mock.patch.object(log, "add", side_effect=OSError(28, "No space left on device")):
+            self.assertEqual(self.no(rec["id"]), 1)
+        self.assertIn("is declined, but the signed line could not be written", self.out[-1])
+        self.assertEqual((self.deploy(rec["id"]), self.marker.exists()), (0, False))
 
     def test_a_no_comes_too_late_once_it_deploys(self):
         sha, rec = self.approved()

@@ -72,6 +72,18 @@ def verify(paths, key):
     return rows
 
 
+def unsigned(store):
+    """The declined records whose signed line is not in Zeus's own log, as rows for verify(): a kill came between the two
+    (zeus/commands.py decline()). Records from before 0.8.3 do not name their line and are left out."""
+    signed = {e.get("sig") for _, _, e in log.entries(store) if isinstance(e, dict)}
+    rows = []
+    for rec in store.history():
+        approval = rec.get("approval") if isinstance(rec.get("approval"), dict) else {}
+        if rec.get("state") == "declined" and approval.get("sig") and approval["sig"] not in signed:
+            rows.append((store.done / (rec["id"] + ".json"), 1, "bad", "declined, but its signed line is not in the log"))
+    return rows
+
+
 def main(args):
     target = args.path or (queue.Store().data / "log")
     paths = files(target)
@@ -95,6 +107,8 @@ def main(args):
         print("zeus verify-log: %s is not hex." % init.KEY_NAME, file=sys.stderr)
         return 1
     rows = verify(paths, key)
+    if not args.path:                                # and that every no is there
+        rows += unsigned(queue.Store())
     bad = [r for r in rows if r[2] == "bad"]
     for p, n, verdict, why in rows:
         if verdict == "bad" or not args.quiet:
