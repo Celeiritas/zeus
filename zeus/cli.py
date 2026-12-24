@@ -105,7 +105,7 @@ def build_parser():
     p.add_argument("--key-file", metavar="FILE", help="the secret.env holding ZEUS_LOG_KEY (default ~/.config/zeus/secret.env)")
     p.add_argument("--quiet", action="store_true", help="print only the bad lines and the total")
     p.set_defaults(func=verify.main)
-    p = sub.add_parser("ask", help="ask the owner a question with options (the Throne's Needs your answer; tier 3, "
+    p = sub.add_parser("ask", help="ask the owner a question with options (on the Throne under Needs your yes; tier 3, "
                                   "no side effect): zeus ask --project zeus --title \"...\" --option yes --option no")
     p.add_argument("--project", required=True, help="the asking project's id, e.g. zeus")
     p.add_argument("--title", required=True, help="the question, one line")

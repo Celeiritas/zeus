@@ -69,7 +69,7 @@ class ThronePluginTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual((s["waiting"], s["deploying"], s["history"], s["alert"]), ([], [], [], None))
         self.assertEqual([d["repo"] for d in s["deployed"]], ["you/argus-ui", "you/hermes"])
-        self.assertEqual(s["line"], "Nothing waiting")
+        self.assertEqual(s["line"], "Nothing needs your yes")
 
     def test_waiting_newest_first_and_expired_shown_without_writing(self):
         self.rec("20261021-090000-argus-ui-aaaaaaa")
@@ -115,7 +115,7 @@ class ThronePluginTest(unittest.TestCase):
         d = s["deployed"][0]
         self.assertEqual((d["deployed"]["version"], d["previous"]["version"]), ("4.9.0", "4.8.0"))
         self.assertIsNone(s["deployed"][1]["deployed"])
-        self.assertEqual(s["line"], "Nothing waiting · argus-ui 4.9.0 deployed", "no health address answers: Zeus's record, never \"live\"")
+        self.assertEqual(s["line"], "Nothing needs your yes · argus-ui 4.9.0 deployed", "no health address answers: Zeus's record, never \"live\"")
 
     def test_history_marks_logs_and_alert(self):
         rid = "20261021-090000-argus-ui-aaaaaaa"
@@ -127,13 +127,17 @@ class ThronePluginTest(unittest.TestCase):
         self.assertEqual(s["alert"]["message"], "argus-ui 4.9.0 failed before the install")
 
     def test_home_status(self):
-        self.assertEqual(self.p.get("status", {}, Ctx())[1], {"line": "Nothing waiting", "needs": False, "action": "", "count": 0})
+        self.assertEqual(self.p.get("status", {}, Ctx())[1], {"line": "Nothing needs your yes", "needs": False, "action": "", "count": 0})
         self.rec("20261021-090000-argus-ui-aaaaaaa")
         st = self.p.get("status", {}, Ctx())[1]
         self.assertEqual((st["needs"], st["action"], st["count"]), (True, "Review argus-ui 4.9.0", 1))
         self.rec("20261021-090001-hermes-aaaaaab", repo="you/hermes")
         self.assertEqual(self.p.get("status", {}, Ctx())[1]["action"], "Review 2 deploys")
         self.assertLessEqual(len(self.p.home_status()["action"]), 32)
+
+    def test_what_is_already_installed_needs_nobody(self):
+        self.rec("20261021-090000-argus-ui-aaaaaaa", state="refused", folder="queue/.done", reason="already installed")
+        self.assertEqual(self.p.get("status", {}, Ctx())[1], {"line": "Nothing needs your yes", "needs": False, "action": "", "count": 0})
 
     def test_log_endpoint(self):
         self.assertEqual(self.p.get("log", {"id": ["../../etc/passwd"]}, Ctx())[0], 400)
@@ -185,6 +189,9 @@ class ThronePluginTest(unittest.TestCase):
         self.assertEqual(self.call("rollback", {"repo": "you/argus-ui", "sha": PREV}, {"Tailscale-User-Login": "owner@example.com"})[2]["argv"][1:],
                          ["rollback", "you/argus-ui", "--sha", PREV, "--user", "owner@example.com"])
         self.assertEqual(self.call("recheck", {"repo": "you/argus-ui"})[2]["argv"][1:], ["request", "you/argus-ui"])
+        self.assertEqual(self.call("recheck", {"repo": "you/argus-ui", "again": True})[2]["argv"][1:], ["request", "you/argus-ui", "--again"])
+        self.assertEqual(self.call("recheck", {"repo": "you/argus-ui", "again": "--file=x"})[2]["argv"][1:], ["request", "you/argus-ui"],
+                         "only a plain true asks to install again; nothing from the page becomes an argument")
         self.assertEqual(self.call("seen", {})[2]["argv"][1:], ["seen"])
 
     def test_zeus_missing_or_slow(self):
@@ -240,9 +247,9 @@ class ThronePluginTest(unittest.TestCase):
         self.assertEqual(json.loads(json.dumps(doc))["asks"][0]["title"], hostile, "the page gets the text as it was asked")
 
     def test_home_status_and_summary_count_asks(self):
-        self.assertEqual(self.p.get("summary", {}, Ctx()), (200, {"asks": 0, "deploys": 0, "needs_you": 0, "line": "Nothing waiting", "stale": 0}))
+        self.assertEqual(self.p.get("summary", {}, Ctx()), (200, {"asks": 0, "deploys": 0, "needs_you": 0, "line": "Nothing needs your yes", "stale": 0}))
         self.ask("ask-20261109-080000-zeus")
-        self.assertEqual(self.p.get("status", {}, Ctx())[1], {"line": "1 question for you · no deploys waiting", "needs": True,
+        self.assertEqual(self.p.get("status", {}, Ctx())[1], {"line": "1 question for you", "needs": True,
                                                               "action": "Answer 1 question", "count": 1})
         self.ask("ask-20261109-070000-hub")
         self.rec("20261021-090000-argus-ui-aaaaaaa")
@@ -410,7 +417,7 @@ class ThronePluginTest(unittest.TestCase):
         s = self.p.snapshot(self.now)
         self.assertEqual([r["stale"] for r in s["waiting"]], [True])
         day = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[fri.weekday()]
-        self.assertEqual(s["line"], "Nothing waiting · 1 old request, expires %s · argus-ui 4.36.0 running" % day)
+        self.assertEqual(s["line"], "Nothing needs your yes · 1 old request, expires %s · argus-ui 4.36.0 running" % day)
         self.assertNotIn(" live", s["line"])
         self.assertEqual(self.p.get("status", {}, Ctx())[1], {"line": s["line"], "needs": False, "action": "", "count": 0})
         self.assertEqual(self.p.get("summary", {}, Ctx())[1], {"asks": 0, "deploys": 0, "needs_you": 0, "line": s["line"], "stale": 1})

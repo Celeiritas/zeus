@@ -21,7 +21,7 @@ Version 0.6.1 (2026-11-09). 0.6.1 changes two printed lines (who approved a depl
 - **0.2 the yes:** `approve` from the Throne or over ssh (`zeus deploy <repo>` is request + approve in one line), Janus's check, the signed log, `verify-log`.
 - **0.3 the deploy:** `deploy-run` under `systemd-run`, hold vs auto-rollback, `rollback`, the alert file.
 - **0.4 the Throne page:** the list, the 3-second hold, the live log, History with filters, the accessibility tests.
-- **0.5 the decision inbox:** a session asks the owner a question with options (`zeus ask`), the owner answers with one tap under **Needs your answer** on the Throne (or `zeus answer`), and the session reads the answer back (`zeus asks --json`); the record and every answer are signed, an answer is given once and runs nothing.
+- **0.5 the decision inbox:** a session asks the owner a question with options (`zeus ask`), the owner answers with one tap under **Needs your yes** on the Throne (or `zeus answer`), and the session reads the answer back (`zeus asks --json`); the record and every answer are signed, an answer is given once and runs nothing.
 - **0.6 staged packs** (`docs/design.md` §15): for a repository whose build needs files only `{{PC}}` has, the session builds there, stages an immutable pack on the server and asks with `zeus stage-request <repo> --version <v> --sha <commit>`; the Throne shows the version, commit, changelog, tests and pack size; on the owner's hold Zeus re-checks the commit on `main` and the pack's sha256, size and time, copies it, and runs the one fixed install script named in `repos.json` (`kind: staged-pack`, template `examples/install-pack.sh.example`); a rollback puts back the previous set-aside copy.
 
 **Not built:**

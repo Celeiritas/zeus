@@ -3,14 +3,16 @@
 // zeus#11 "done means": every field on a request card; a 1 s press sends nothing; a 3 s press approves {id, sha} with who
 // is asking; the keyboard hold works; 375 px without sideways scroll; reduced motion draws no ring; every state is an
 // icon and a word; an expired row has Check main again. Plus: decline with a reason word, Home's "Needs you", the alert.
-// 0.5.0, the decision inbox (docs/design.md §14): Needs your answer above Waiting for your yes, its empty state, an
-// option is a tap (pointer, Enter or Space) that sends {id, index}, what a session wrote stays text, Home counts asks,
+// 0.5.0, the decision inbox (docs/design.md §14): a question above the installs under Needs your yes (one heading and one
+// empty sentence for both since 0.8.3), an option is a tap (pointer, Enter or Space) that sends {id, index}, what a session wrote stays text, Home counts asks,
 // api/throne/summary, 375 px and reduced motion.
 // 0.7.0, readable on a phone (docs/design.md §9): what really runs (a health address the test serves itself), a request
 // older than that is stale (no Deploy, never approved), Deploy with its sentence above the fold at 412 x 915 under 150
 // lines of notes, the notes folded and shown without markdown marks, Decline 16 px away, one Check main again per program,
 // Roll back folded when the record differs, History 5 rows then Show older, 44 px controls, sizes 16/14/12 and weights
 // 400/600, no sideways scroll at 360 px.
+// 0.8.3, only real decisions: a repeat request (already installed, already waiting) is folded in History and never a failure,
+// Install ... again asks Zeus for a request and installs nothing, a running deploy names the version that would come back.
 const {BASE, check, page, center, noOverflow, shot, run} = require('./lib');
 const fs = require('fs'), path = require('path'), http = require('http');
 const D = process.env.ZEUS_DATA, SHA = 'a'.repeat(40), PREV = 'b'.repeat(40);
@@ -48,15 +50,16 @@ run(async b => {
   for (const [what, re] of [['repository and version', /argus-ui\s*4\.9\.0/], ['subject', /Mentor: Learn phase/], ['commit', /aaaaaaa/], ['changelog', /A hint ladder/],
     ['checks', /checks passed/], ['files', /12 files changed/], ['expiry', /expires in (47 h|2 d)/]]) check(re.test(txt), `a request card shows the ${what}`);
   check(await t.locator(`a[href="https://github.com/you/argus-ui/commit/${SHA}"]`).count() === 1, 'the commit links to GitHub');
-  check(/Nothing is waiting for you\./.test(await p.locator('section[aria-labelledby="t-ask"]').textContent()), 'Needs your answer: the empty state says nothing is waiting for you');
-  check(await p.locator('#t-ask').evaluate(h => !!(h.compareDocumentPosition(document.getElementById('t-wait')) & Node.DOCUMENT_POSITION_FOLLOWING)), 'Needs your answer comes above Waiting for your yes');
+  const yes = q => q.locator('section[aria-labelledby="t-wait"]');
+  check(await p.locator('.throne h3', {hasText: /yes|answer/i}).allTextContents().then(t => t.join() === 'Needs your yes') && !/Nothing needs/.test(await yes(p).textContent()),
+    'installs only: one heading, Needs your yes, and nothing on it says that nothing waits');
   const realm = p.locator('.tablet[data-id="20261023-080000-realm-ccccccc"]');
   check(/Changes the realm's own rules: janus\/routes\.json/.test(await realm.locator('.rules').textContent()) && /no checks/.test(await realm.textContent()), "a config change wears the rules badge, naming the files");
   check(/Zeus says: argus-ui 4\.8\.1 failed/.test(await p.locator('.talert').textContent()), "Zeus's alert shows at the top");
 
   const col = s => p.locator(s).evaluate(e => e.closest('.tcol').getBoundingClientRect().x);
-  check(await col('#t-wait') < await col('#t-live') && await col('#t-ask') === await col('#t-wait') && Math.abs((await p.locator('#t-ask').boundingBox()).y - (await p.locator('#t-live').boundingBox()).y) < 2,
-    'wide screen: Needs your answer, then Waiting for your yes, on the left; Deployed now beside them on the right');
+  check(await col('#t-wait') < await col('#t-live') && Math.abs((await p.locator('#t-wait').boundingBox()).y - (await p.locator('#t-live').boundingBox()).y) < 2,
+    'wide screen: Needs your yes on the left; Deployed now beside it on the right');
   await p.evaluate(() => { window.moved = []; const a = Element.prototype.animate; Element.prototype.animate = function (k, o) { if (this.id === 'argus') moved.push(o && o.duration); return a.call(this, k, o); }; });
   const go = t.locator('button.go'), [x, y] = await center(go);
   check(await go.locator('.hold-label').textContent() === 'Deploy argus-ui 4.9.0' && /hold 3 seconds/.test(await go.getAttribute('aria-label')), 'the button is verb-first, names what it deploys, and says it must be held');
@@ -89,7 +92,7 @@ run(async b => {
   await realm.locator('input[value="not-ready"]').check(); await realm.locator('button[type=submit]').click();
   await p.locator('.tablet').first().waitFor({state: 'detached', timeout: 5000}).catch(() => {});
   check(JSON.stringify(calls().find(c => c[0] === 'decline')) === JSON.stringify(['decline', '20261023-080000-realm-ccccccc', '--reason', 'not-ready', '--user', 'owner@example.com', '--ip', '203.0.113.7']), 'Decline sends the reason word');
-  check(await p.locator('.tablet').count() === 0 && /Nothing waits for your yes/.test(await p.locator('.throne').textContent()), 'the list is empty and says what happens next');
+  check(await p.locator('.tablet').count() === 0 && await yes(p).locator('.empty').textContent() === 'Nothing needs your yes.', 'the list is empty and says so in one sentence');
 
   // deployed now: roll back by holding Space
   const live = p.locator('.live[data-repo="you/argus-ui"]');
@@ -144,7 +147,8 @@ run(async b => {
   const sum = await k.evaluate(async u => (await fetch(u)).json(), BASE + 'api/throne/summary');
   check(sum.asks === 2 && sum.deploys === 1 && sum.needs_you === 3 && /2 questions for you/.test(sum.line), 'api/throne/summary counts asks and deploys ' + JSON.stringify(sum));
   await k.goto(BASE + 'throne'); await k.locator('.ask').first().waitFor();
-  check(await k.locator('.ask').count() === 2, 'Needs your answer lists the open asks; the expired and answered ones are not buttons');
+  check(await yes(k).locator('.ask').count() === 2, 'Needs your yes lists the open asks; the expired and answered ones are not buttons');
+  check(await yes(k).locator('.ask').last().evaluate(a => !!(a.compareDocumentPosition(document.querySelector('.tablet')) & Node.DOCUMENT_POSITION_FOLLOWING)), 'questions come above installs, under the same heading');
   check(await k.locator('.ask').first().getAttribute('data-id') === 'ask-20261109-070000-spartamelee', 'the ask waiting longest is on top');
   const ev = k.locator('.ask[data-id="ask-20261109-070000-spartamelee"]');
   check(await k.evaluate(() => window.pwned === undefined) && await ev.locator('img, script, h4 b').count() === 0, "what a session wrote stays text: no element is made from it");
@@ -174,7 +178,8 @@ run(async b => {
   // Space on an option of the other ask
   await k.locator('.ask[data-id="ask-20261109-080000-zeus"] button.opt2').focus(); await k.keyboard.press(' ');
   await k.locator('.ask').first().waitFor({state: 'detached', timeout: 5000});
-  check(calls().filter(c => c[0] === 'answer').length === 2 && /Nothing is waiting for you/.test(await k.locator('section[aria-labelledby="t-ask"]').textContent()), 'Space answers too; then the empty state returns');
+  check(calls().filter(c => c[0] === 'answer').length === 2 && await k.locator('.tablet').count() === 1 && !/Nothing needs your yes/.test(await yes(k).textContent()),
+    'Space answers too; an install still waits, so the page does not say that nothing does');
   const hasGlint = await k.evaluate(() => typeof fx === 'object' && typeof fx.glint === 'function');
   check(!hasGlint || await k.evaluate(() => glints.length >= 1), hasGlint ? 'an answer glints the card (motion allowed)' : 'glint: this Elaia is older than 4.18, skipped');
   check(k.errors.length === 0, 'no page errors (asks) ' + k.errors.join(' | '));
@@ -215,6 +220,9 @@ run(async b => {
   STATES.forEach((st, i) => { const id = `202610${String(10 + i).padStart(2, '0')}-090000-argus-ui-${String(i).padStart(7, '0')}`;
     rec(id, {state: st, version: `4.${20 + i}.0`, reason: st === 'deployed' ? undefined : `it was ${st}`}, 'queue/.done');
     fs.writeFileSync(path.join(D, 'log', `deploy-${id}.log`), `zeus: t deploying you/argus-ui 4.${20 + i}.0\n`); });
+  rec('20261030-090000-argus-ui-7777777', {state: 'refused', version: '4.33.0', reason: 'already installed'}, 'queue/.done');
+  rec('20261030-090001-argus-ui-7777778', {state: 'refused', version: '4.33.0', reason: 'already waiting as 20261101-050000-argus-ui-3333333; nothing was fetched'}, 'queue/.done');
+  rec('20261001-090000-argus-ui-7777779', {state: 'refused', version: '4.19.0', reason: 'commit 7777779 is not on main of you/argus-ui'}, 'queue/.done');
   const before = calls().length;
 
   const m = await page(b, 412, 915); await m.setExtraHTTPHeaders(WHO);
@@ -281,8 +289,15 @@ run(async b => {
     && /Zeus puts 4\.32\.0 back in place of 4\.36\.0/.test(await lv.textContent()), 'Other actions opens Roll back, which says it replaces what runs now');
   await lv.scrollIntoViewIfNeeded(); if (process.env.SHOTS) await lv.screenshot({path: path.join(process.env.SHOTS, 'live-412-drift.png')});
 
-  const hrows = m.locator('.hist .hrow'), older = m.locator('#t-older');
-  const total = STATES.length;   // All is what happened: the two waiting requests are not repeated there (0.7.0)
+  const again = hv.locator('button.again');
+  check(await again.textContent() === 'Install 0.9.0 again' && await again.evaluate(b => !b.classList.contains('hold')) && await lv.locator('button.again').count() === 0,
+    'what runs is what Zeus deployed: Install 0.9.0 again; not where the two differ');
+  check(/Asks for your yes first\./.test(await hv.textContent()), 'Install again says that it asks first');
+  await again.click(); await m.locator('#tstatus', {hasText: 'hermes 0.9.0 now needs your yes.'}).waitFor({timeout: 5000});
+  check(JSON.stringify(calls().slice(before)) === JSON.stringify([['request', 'you/hermes', '--again']]), 'Install again asks Zeus for a request, and nothing else');
+
+  const hrows = m.locator('section[aria-labelledby="t-hist"] > .hist .hrow'), older = m.locator('#t-older');
+  const total = STATES.length + 1;   // All is what happened: the two waiting requests are not repeated there (0.7.0), nor the two repeat requests (0.8.3)
   check(await hrows.count() === 5 && await older.textContent() === `Show older (${total - 5})` && await older.getAttribute('aria-expanded') === 'false'
     && await m.locator('.hist .hrow', {hasText: '4.37.0'}).count() === 0, 'History shows the newest 5 rows of what happened (not the waiting ones again), then Show older');
   const fr = await m.locator('[data-f]').evaluateAll(bs => bs.map(x => Math.round(x.getBoundingClientRect().top)));
@@ -290,8 +305,16 @@ run(async b => {
   if (process.env.SHOTS) await m.locator('section[aria-labelledby="t-hist"]').screenshot({path: path.join(process.env.SHOTS, 'history-412-folded.png')});
   await older.click();
   check(await hrows.count() === total && await m.locator('#t-older').getAttribute('aria-expanded') === 'true' && await m.locator('.hist button.re').count() === 0, 'Show older shows the rest; no row carries Check main again');
+  const reps = m.locator('details.repeats');
+  check(await reps.locator('summary').textContent() === 'Details: 2 repeat requests' && await reps.locator('.hrow').first().isHidden(), 'repeat requests are folded under Details');
+  await reps.locator('summary').click();
+  check(/already installed/.test(await reps.textContent()) && /already waiting as/.test(await reps.textContent()) && await reps.locator('.hrow').first().isVisible(), 'opened, each says why it did not ask');
+  await reps.locator('summary').click();
+  await m.locator('[data-f="failed"]').click();
+  check(await hrows.count() === 3 && /not on main/.test(await m.locator('section[aria-labelledby="t-hist"] > .hist').textContent()) && !/already/.test(await m.locator('section[aria-labelledby="t-hist"] > .hist').textContent()),
+    'the Failed filter keeps a real refusal and leaves the repeat requests out');
   await m.locator('[data-f="waiting"]').click();
-  check(/old request/.test(await m.locator('.hist .hrow', {hasText: '4.33.0'}).locator('.chip').textContent()) && /waiting/.test(await m.locator('.hist .hrow', {hasText: '4.37.0'}).locator('.chip').textContent()),
+  check(/old request/.test(await hrows.filter({hasText: '4.33.0'}).locator('.chip').textContent()) && /waiting/.test(await hrows.filter({hasText: '4.37.0'}).locator('.chip').textContent()),
     'the Waiting filter marks the stale request "old request" (icon and word)');
   await m.locator('[data-f="all"]').click();
   const inThrone = sel => m.evaluate(q => { const a = document.activeElement; return !!a && !!a.closest('.throne') && a.matches(q); }, sel);
@@ -338,6 +361,7 @@ run(async b => {
   const eq = z.locator('.tablet[data-id="20261111-060000-argus-ui-4444444"]');
   check(await eq.locator('button.go').count() === 1 && !/Older than what runs/.test(await eq.textContent()) && await eq.evaluate(li => !li.classList.contains('old')),
     'an equal version with another commit is not stale: it keeps its Deploy');
+  check(await z.locator('.live[data-repo="you/hermes"] button.again').count() === 0, 'a request for hermes waits already: no Install again beside it');
   check(await eq.locator('.same').count() === 1 && await eq.locator('.same').textContent() === 'Same version number as what runs, a newer commit on main.'
     && await z.locator('.tablet .same').count() === 1, '0.7.1: the equal-version card says in one line why it is there (and no other card does)');
   if (process.env.SHOTS) { await eq.scrollIntoViewIfNeeded(); await z.screenshot({path: path.join(process.env.SHOTS, 'equal-version-412x915.png')}); }
@@ -350,6 +374,7 @@ run(async b => {
   await dp.goto(BASE + "throne"); await dp.locator(".run").first().waitFor();
   const ylv = dp.locator('.live[data-repo="you/argus-ui"]');
   check(/Zeus is deploying a new version now\./.test(await ylv.textContent()) && !/installed some other way|by hand/.test(await ylv.textContent()), 'while Zeus deploys it: no drift sentence, only what is true');
+  check(/If it fails after the install, Zeus puts 4\.33\.0 back\./.test(await dp.locator('.run').textContent()), 'a running deploy names the version that would come back');
   check(/the newer version was installed some other way/.test(await dp.locator('.live[data-repo="you/hermes"]').textContent()) === false, 'hermes has no drift: nothing said');
   await dp.close();
   fs.unlinkSync(path.join(D, 'queue', '.done', '20261111-070000-argus-ui-5555555.json'));

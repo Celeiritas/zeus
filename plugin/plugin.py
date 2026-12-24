@@ -4,7 +4,7 @@ Reads are file reads under Zeus's data folder (queue/, queue/.done/, state/, log
 request past its expiry is shown as expired, and Zeus marks it so himself when he next reads the queue. Since 0.7.0 a
 read also asks each repository's `health.http` address on 127.0.0.1 which version really runs (`running_version()`:
 GET only, 1 s, kept 30 s), so the page never calls an older record "live"; a write never asks. The decision
-inbox (queue/ask-*.json, docs/design.md §14) is read the same way: open asks under "Needs your answer", and a tap on an
+inbox (queue/ask-*.json, docs/design.md §14) is read the same way: open asks come first under "Needs your yes", and a tap on an
 option runs `zeus answer <id> --index <n>`. Every write
 runs the zeus command with fixed arguments and returns what Zeus said; Zeus (and Janus behind him) decides. The plugin
 never decides, never writes a file and never runs a shell.
@@ -325,12 +325,13 @@ def _day(iso, now):
 
 def status_line(waiting, live, opened=(), now=None):
     """One sentence: questions, deploys that need a yes, old requests (older than what runs; they expire by
-    themselves), and per repository the version that runs ("running") or, when nothing answers, Zeus's last deploy."""
+    themselves; "Nothing needs your yes" without a question or a deploy), and per repository the version that runs ("running") or, when nothing answers, Zeus's last deploy."""
     now = now or datetime.now(timezone.utc).astimezone()
     old = [r for r in waiting if r.get("stale")]
     n, q = len(waiting) - len(old), len(opened)
     parts = ["%d question%s for you" % (q, "" if q == 1 else "s")] if q else []
-    parts.append("%d deploy%s waiting" % (n, "" if n == 1 else "s") if n else "Nothing waiting" if not q else "no deploys waiting")
+    if n or not q:
+        parts.append("%d deploy%s waiting" % (n, "" if n == 1 else "s") if n else "Nothing needs your yes")
     if len(old) == 1:
         parts.append("1 old request, expires %s" % _day(old[0].get("expires"), now))
     elif old:
@@ -428,7 +429,7 @@ def post(path, body, ctx):
     elif path == "recheck":
         if not REPO.match(repo):
             return 400, {"ok": False, "msg": "bad repository"}
-        args = ["request", repo]
+        args = ["request", repo] + (["--again"] if body.get("again") is True else [])
     elif path == "seen":
         args = ["seen"]
     elif path == "answer":

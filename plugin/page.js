@@ -1,10 +1,10 @@
-// Zeus · Throne (docs/design.md §9, §14): the questions sessions asked you, what waits for your yes, what is deploying, what runs now, and what happened.
+// Zeus · Throne (docs/design.md §9, §14): what needs your yes (questions from sessions, then installs), what is deploying, what runs now, and what happened.
 // A list first: every card and button is in the tab order, and each state is an icon plus a word. Pictures only confirm
 // what the words already say (the bolt on an approval, the tablet crumbling on a decline; both skipped with reduced motion).
 // Deploy and Roll back are 3-second holds (api.holdConfirm), each with one sentence saying what it does; Decline sits apart
 // and asks for a reason word. A request older than what runs (stale, 0.7.0) offers Decline only. Nothing here decides:
 // each button runs zeus through the plugin, and Zeus, with Janus behind him, says yes or no.
-// Needs your answer (the decision inbox, tier 3): a session's question with its options as buttons. A choice is a tap,
+// A question (the decision inbox, tier 3) comes from a session and has its options as buttons. A choice is a tap,
 // not a hold, because an answer runs nothing; it is recorded once and can't be changed afterwards.
 leafy.register('throne', (() => {
   const STATE = {pending: ['⏳', 'waiting'], held: ['⏸', 'held'], approved: ['✓', 'approved'], deploying: ['⚡', 'deploying'],
@@ -16,9 +16,10 @@ leafy.register('throne', (() => {
   const REASONS = [['not-now', 'Not now'], ['not-ready', 'Not ready'], ['wrong-commit', 'Wrong commit'], ['testing', 'Still testing']];
   const FILTERS = [['all', 'All'], ['waiting', 'Waiting'], ['expired', 'Expired'], ['failed', 'Failed']];
   const FAILED = ['failed', 'rolled-back', 'refused'];
+  const repeat = r => r.state === 'refused' && /^already (installed|waiting as )/.test(r.reason || '');   // zeus/queue.py admit(): nothing was asked, nothing went wrong
   const NEWEST = 5;   // History shows the newest five rows; one control shows the rest
   const LONG = 20;    // notes longer than this get a second Hide the notes at their end
-  let A = null, ROOT = null, S = null, filter = 'all', timer = 0, said = '', heard = '', stale = false, askedOpen = false, olderOpen = false;
+  let A = null, ROOT = null, S = null, filter = 'all', timer = 0, said = '', heard = '', stale = false, askedOpen = false, olderOpen = false, repeatsOpen = false;
   const openLogs = new Set(), openNotes = new Set(), openOther = new Set();   // what the reader unfolded stays unfolded across redraws
   const $ = (s, el = ROOT) => el.querySelector(s), $$ = (s, el = ROOT) => [...el.querySelectorAll(s)];
   const e = s => A.esc(String(s ?? ''));
@@ -76,7 +77,7 @@ leafy.register('throne', (() => {
 
   const still = () => !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
 
-  /* ---------- needs your answer: the decision inbox ---------- */
+  /* ---------- questions: the decision inbox ---------- */
   function askCard(r) {
     return `<li class="ask" data-id="${e(r.id)}">
       <div class="thead"><h4>${e(r.title)}</h4>${chip('open', STATE)}</div>
@@ -95,7 +96,7 @@ leafy.register('throne', (() => {
     </li>`;
   }
 
-  /* ---------- the four sections ---------- */
+  /* ---------- installs, deploying, deployed now, history ---------- */
   function tablet(r) {
     // In this order, so a tired reader decides on the first screen: (a) one summary line, (b) Deploy with one sentence of
     // consequence, (c) Decline apart, quieter, with its own sentence, (d) the notes folded, (e) the commit inside the fold.
@@ -132,17 +133,19 @@ leafy.register('throne', (() => {
     </li>`;
   }
   function running(r) {
+    const own = liveOf(r).deployed, back = own && own.sha !== r.sha ? ver(own) : '';   // what restore() in zeus/deploy.py puts back
     return `<li class="run" data-id="${e(r.id)}">
       <h4>${r.action === 'rollback' ? 'Rolling back' : 'Deploying'} ${e(name(r))} ${e(ver(r))}</h4>
       <ol class="stages" aria-label="Stages">${(r.stages || []).map(s => { const [i, w] = STAGE[s.state] || STAGE.todo;
-        return `<li class="st-${e(s.state)}"><span aria-hidden="true">${i}</span> ${e(s.name)} <span class="sr">(${w})</span>${s.name === 'install' ? '<small>from here on, a failure puts the previous version back</small>' : ''}</li>`; }).join('')}</ol>
+        return `<li class="st-${e(s.state)}"><span aria-hidden="true">${i}</span> ${e(s.name)} <span class="sr">(${w})</span>${s.name === 'install' && back ? `<small>from here on, a failure puts ${e(back)} back</small>` : ''}</li>`; }).join('')}</ol>
       <pre class="tail" tabindex="0" aria-label="The last lines of the deploy log">${e((r.tail || []).join('\n'))}</pre>
-      <p class="meta">There is no Cancel: half a deploy is worse than a whole one. If it fails after the install, Zeus puts back what ran before.</p>
+      <p class="meta">There is no Cancel: half a deploy is worse than a whole one. If it fails after the install, ${back ? `Zeus puts ${e(back)} back` : 'there is no earlier version for him to put back'}.</p>
     </li>`;
   }
   // Deployed now, in words: what runs (when the program answers), and only when Zeus's own record differs, one sentence on
   // how. Roll back keeps its hold and says what it puts in place of what; when the record differs from what runs, its
   // target is older than a person would expect, so it sits folded behind "Other actions". One Check main again per program.
+  // What is installed is no longer asked about (zeus/queue.py), so Install ... again is the way to ask for it once more.
   // While Zeus deploys that program, what runs moves ahead of his record (after the install, before the health check
   // passes), so no drift sentence then: only what is true.
   const DRIFT = {newer: own => `Zeus's own last deploy was ${own}; the newer version was installed some other way.`,
@@ -154,6 +157,7 @@ leafy.register('throne', (() => {
     const who = l && l.approval && l.approval.user ? `, approved${by(l.approval)}` : '';
     const back = p ? `<div class="act"><button type="button" class="back" data-sha="${e(p.sha)}" aria-describedby="rb-${id}">Roll back to ${e(ver(p))}</button>
         <p class="meta" id="rb-${id}">Zeus puts ${e(ver(p))} back in place of ${e(run || ver(l || {}))}, then checks that it works.</p></div>` : '';
+    const again = d.drift === 'same' && !staged(d) && !busy && !S.waiting.some(r => r.repo === d.repo && !r.stale);
     return `<li class="live" data-repo="${e(d.repo)}">
       <h4>${k}</h4>
       ${run ? `<p class="now">Runs now: <b>${e(run)}</b></p>` : l ? `<p class="now">Last deployed by Zeus: <b>${e(ver(l))}</b></p>` : ''}
@@ -162,6 +166,8 @@ leafy.register('throne', (() => {
       ${staged(d) ? '<p class="meta">A new version comes from a pack staged by its session.</p>'
         : `<div class="act"><button type="button" class="re" data-repo="${e(d.repo)}" aria-describedby="re-${id}">Check main again</button>
         <p class="meta" id="re-${id}">Looks for a newer version. Installs nothing.</p></div>`}
+      ${again ? `<div class="act"><button type="button" class="again" aria-describedby="again-${id}">Install ${e(ver(l))} again</button>
+        <p class="meta" id="again-${id}">Asks for your yes first.</p></div>` : ''}
       ${back && odd ? `<button type="button" class="other" aria-expanded="${open}" aria-controls="other-${id}">${open ? 'Hide other actions' : 'Other actions'}</button>
         <div class="fold" id="other-${id}"${open ? '' : ' hidden'}>${back}</div>` : back}
       ${l && !p ? '<p class="meta">Nothing earlier to roll back to.</p>' : ''}
@@ -177,25 +183,24 @@ leafy.register('throne', (() => {
     </li>`;
   }
   const shown = () => {
-    const w = S.waiting, h = S.history;
+    const w = S.waiting, h = S.history.filter(r => !repeat(r));
     return filter === 'waiting' ? w : filter === 'expired' ? h.filter(r => r.state === 'expired') : filter === 'failed' ? h.filter(r => FAILED.includes(r.state)) : h;   // All = what happened; waiting requests have their own section
   };
 
   function draw() {
     const focus = document.activeElement && ROOT.contains(document.activeElement) ? key(document.activeElement) : null;
-    const hist = shown(), fresh = S.waiting.filter(r => !r.stale), olds = S.waiting.filter(r => r.stale);
+    const hist = shown(), repeats = S.history.filter(repeat), fresh = S.waiting.filter(r => !r.stale), olds = S.waiting.filter(r => r.stale);
     ROOT.innerHTML = `<div class="throne">
       <p class="tline" id="tstatus" role="status">${e(said || S.line)}</p>
       <p class="sr" aria-live="polite" id="tstage"></p>
       ${S.alert ? `<div class="talert ${S.alert.level === 'alert' ? 'bad' : ''}"><p><span aria-hidden="true">⚠</span> <b>Zeus says:</b> ${e(S.alert.message)}</p><button type="button" class="seen">Mark as read</button></div>` : ''}
       <div class="tcols"><div class="tcol">
-      <section aria-labelledby="t-ask"><h3 id="t-ask">Needs your answer</h3>
-        ${(S.asks || []).length ? `<ul class="asks">${S.asks.map(askCard).join('')}</ul>` : '<p class="empty">Nothing is waiting for you.</p>'}
-        ${(S.asked || []).length ? `<details class="asked"${askedOpen ? ' open' : ''}><summary>Answered and expired (${S.asked.length})</summary><ul class="hist">${S.asked.map(askedRow).join('')}</ul></details>` : ''}</section>
-      <section aria-labelledby="t-wait"><h3 id="t-wait">Waiting for your yes</h3>
-        ${fresh.length ? `<ul class="tablets">${fresh.map(tablet).join('')}</ul>`
-          : '<p class="empty">Nothing waits for your yes. A new version shows up here within the hour.</p>'}
-        ${olds.length ? `<h4 class="oldh" id="t-old">Old requests</h4><ul class="tablets" aria-labelledby="t-old">${olds.map(tablet).join('')}</ul>` : ''}</section>
+      <section aria-labelledby="t-wait"><h3 id="t-wait">Needs your yes</h3>
+        ${S.asks.length ? `<ul class="asks">${S.asks.map(askCard).join('')}</ul>` : ''}
+        ${fresh.length ? `<ul class="tablets">${fresh.map(tablet).join('')}</ul>` : ''}
+        ${S.asks.length || fresh.length ? '' : '<p class="empty">Nothing needs your yes.</p>'}
+        ${olds.length ? `<h4 class="oldh" id="t-old">Old requests</h4><ul class="tablets" aria-labelledby="t-old">${olds.map(tablet).join('')}</ul>` : ''}
+        ${S.asked.length ? `<details class="asked"${askedOpen ? ' open' : ''}><summary>Answered and expired (${S.asked.length})</summary><ul class="hist">${S.asked.map(askedRow).join('')}</ul></details>` : ''}</section>
       ${S.deploying.length ? `<section aria-labelledby="t-run"><h3 id="t-run">Deploying</h3><ul class="runs">${S.deploying.map(running).join('')}</ul></section>` : ''}
       </div><div class="tcol">
       <section aria-labelledby="t-live"><h3 id="t-live">Deployed now</h3>
@@ -203,7 +208,8 @@ leafy.register('throne', (() => {
       <section aria-labelledby="t-hist"><h3 id="t-hist">History</h3>
         <div class="filters" role="group" aria-label="Show">${FILTERS.map(([v, l]) => `<button type="button" data-f="${v}" aria-pressed="${v === filter}">${l}</button>`).join('')}</div>
         ${hist.length ? `<ul class="hist">${hist.slice(0, olderOpen ? hist.length : NEWEST).map(row).join('')}</ul>` : '<p class="empty">Nothing here yet.</p>'}
-        ${hist.length > NEWEST ? `<button type="button" class="older" id="t-older" aria-expanded="${olderOpen}">${olderOpen ? `Show only the newest ${NEWEST}` : `Show older (${hist.length - NEWEST})`}</button>` : ''}</section></div></div></div>`;
+        ${hist.length > NEWEST ? `<button type="button" class="older" id="t-older" aria-expanded="${olderOpen}">${olderOpen ? `Show only the newest ${NEWEST}` : `Show older (${hist.length - NEWEST})`}</button>` : ''}
+        ${repeats.length ? `<details class="repeats"${repeatsOpen ? ' open' : ''}><summary id="t-repeats">Details: ${plural(repeats.length, 'repeat request')}</summary><ul class="hist">${repeats.map(row).join('')}</ul></details>` : ''}</section></div></div></div>`;
     wire();
     if (focus) { const el = find(focus); if (el) el.focus(); }
   }
@@ -227,7 +233,7 @@ leafy.register('throne', (() => {
   }
   function wire() {
     $$('.ask').forEach(li => {
-      const r = (S.asks || []).find(x => x.id === li.dataset.id); if (!r) return;
+      const r = S.asks.find(x => x.id === li.dataset.id); if (!r) return;
       $$('button.opt', li).forEach(b => b.onclick = () => {
         const i = Number(b.dataset.i), opt = r.options[i - 1];
         $$('button.opt', li).forEach(x => { x.disabled = true; });
@@ -237,6 +243,7 @@ leafy.register('throne', (() => {
       });
     });
     const det = $('details.asked'); if (det) det.ontoggle = () => { askedOpen = det.open; };
+    const rep = $('details.repeats'); if (rep) rep.ontoggle = () => { repeatsOpen = rep.open; };
     $$('.tablet').forEach(li => {
       const r = S.waiting.find(x => x.id === li.dataset.id); if (!r) return;
       const go = $('.go', li);   // a stale request has no Deploy: nothing on its card can send approve
@@ -256,6 +263,8 @@ leafy.register('throne', (() => {
       const d = S.deployed.find(x => x.repo === li.dataset.repo), other = $('.other', li);
       if (other) other.onclick = () => { const box = $('.fold', li), open = box.hidden; box.hidden = !open; other.setAttribute('aria-expanded', String(open));
         other.textContent = open ? 'Hide other actions' : 'Other actions'; if (open) openOther.add(d.repo); else openOther.delete(d.repo); };
+      const ag = $('.again', li);
+      if (ag) ag.onclick = () => { ag.disabled = true; ask('recheck', {repo: d.repo, again: true}, `${name(d)} ${ver(d.deployed)} now needs your yes.`); };
       const b = $('.back', li); if (!b) return;
       A.holdConfirm(b, () => ask('rollback', {repo: d.repo, sha: b.dataset.sha}, `Rolling ${name(d)} back to ${ver(d.previous)}.`, li, x => A.fx.bolt(x)));
     });
