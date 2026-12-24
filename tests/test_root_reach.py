@@ -746,29 +746,25 @@ class ArmedTest(ReachCase):
         self.assertEqual(self.lines(run)[-1]["reason"], "check-in-refused")
         self.assertTrue(self.reach_file(run).exists())
         self.assertEqual(logs.read_result(self.ctx, run)["sentence"],
-                         "Root stopped while This action ran, so it may be half done; it will be put back "
-                         "(after a game, if one runs).")
+                         "Root stopped while This action ran, so it may be half done; it will be put back.")
         os.chmod(self.ctx.etc / "config.json", 0o644)
         self.tick(run)
         self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
 
-    def test_a_game_delays_this_put_back_too_and_nothing_keeps_the_change(self):
-        """Design §16.7: a running game delays a put-back by at most 15 minutes, also one after a crash; not at boot."""
-        for how in ("tick", "start"):
+    def test_a_game_does_not_delay_this_put_back(self):
+        """Design §16.7: after a crash the change comes off at once; the 15 minutes of a game are for every other one."""
+        for how in ("tick", "start", "boot"):
             with self.subTest(how):
                 self.setUp()
-                _, run = self.killed()
                 self.game()
-                go = (lambda: self.tick(run)) if how == "tick" else self.start
-                go()
-                self.put(self.close.check_in(run))
-                self.start()
-                self.assertEqual(self.lines(run)[-1]["reason"], "check-in-refused")
-                self.at(899)
-                go()
-                self.assertTrue(self.reach_file(run).exists())
-                self.at(900)
-                go()
+                with mock.patch.object(runner.games, "running", return_value=None):     # the game began after the check
+                    _, run = self.killed()
+                if how == "tick":
+                    self.tick(run)
+                elif how == "start":
+                    self.start()
+                else:
+                    self.assertEqual(reach.boot(self.ctx), 0)
                 self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
 
     def test_a_running_start_is_not_taken_for_a_dead_one(self):

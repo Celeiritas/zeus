@@ -19,8 +19,8 @@ it moves to reach/done/ once its lines are written.
 The reach file is on disk before the script starts (`armed`, Z3): a script that can cut the phone off may be cut off
 itself (a crash, a power cut) after it changed the network and before root noted anything. Only the start that holds
 lib/lock runs scripts, so whoever holds the lock and finds an armed file knows that its start died: the change may be
-half done, no check-in can keep it, and it is put back without waiting for its deadline ("root stopped while it ran").
-Only a running game still delays it, by at most `reach_game_max_s`, as it delays every put-back (design §16.7).
+half done, no check-in can keep it, and it is put back at once ("root stopped while it ran"), also while a game runs:
+the phone may be cut off and cannot rescue it, so waiting helps nobody (design §16.7).
 
 A deadline is kept on two clocks: the wall clock, and the seconds since this boot, which nobody sets. Whichever passes
 first counts, so a wall clock that ran ahead when the wait began, and was set right since, no longer puts back late.
@@ -328,9 +328,9 @@ def _game_waited(ctx, doc):
 
 def _handle(ctx, path, doc, loaded, after_restart):
     """One waiting check at this moment: a file that says final is finished (never put back); otherwise nothing
-    before the deadline (an armed file has none: its start died); after it, put back, except while a game runs (the
-    undo has game_check) for at most reach_game_max_s from the first time one was seen running. True when a put-back
-    ran."""
+    before the deadline; after it, put back, except while a game runs (the undo has game_check) for at most
+    reach_game_max_s from the first time one was seen running. An armed file has neither: its start died, and it is put
+    back at once. True when a put-back ran."""
     if doc["final"] is not None:
         _finish(ctx, path, doc, doc["final"], loaded)
         return False
@@ -343,12 +343,11 @@ def _handle(ctx, path, doc, loaded, after_restart):
         put_back(ctx, path, doc, loaded, CRASHED if doc["armed"] else "no check-in, after a restart")
         return True
     undo = loaded.actions.get(doc["undo"])
-    if undo is not None and undo.game_check and loaded.cfg.reach_game_max_s > 0:
+    if not doc["armed"] and undo is not None and undo.game_check and loaded.cfg.reach_game_max_s > 0:
         if games.running(ctx, loaded.cfg.games) is not None:
             if _game_waited(ctx, doc) < loaded.cfg.reach_game_max_s:
                 return False
-            put_back(ctx, path, doc, loaded, CRASHED if doc["armed"]
-                     else "no check-in, after %d minutes of game" % _game_minutes(loaded))
+            put_back(ctx, path, doc, loaded, "no check-in, after %d minutes of game" % _game_minutes(loaded))
             return True
     put_back(ctx, path, doc, loaded, CRASHED if doc["armed"] else "no check-in")
     return True
