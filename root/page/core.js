@@ -162,6 +162,22 @@ export function keyList(storage) {
   };
 }
 
+/** The five words of a registration that may still wait at the PC, for an hour: the page can be reloaded meanwhile. */
+export function shownWords(storage) {
+  const NAME = "zeus-root/words";
+  return {
+    get(now) {
+      try {
+        const x = JSON.parse(storage.getItem(NAME));
+        return x && Array.isArray(x.words) && x.words.length === 5 && x.words.every((w) => /^[a-z]{1,12}$/.test(w))
+          && Math.abs(now - x.t) < 3600 ? x.words : null;
+      } catch { return null; }
+    },
+    keep(words, now) { try { storage.setItem(NAME, JSON.stringify({ words, t: now })); } catch { /* they stay on screen */ } },
+    drop() { try { storage.removeItem(NAME); } catch { /* an hour ends it */ } },
+  };
+}
+
 /**
  * When may the button be pressed? Its words must have been on screen for a second, whole; and for a second again after the
  * page was hidden or lost focus. A press that began before that does not count, so a tap meant for something else that was

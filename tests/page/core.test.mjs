@@ -130,3 +130,15 @@ test("the button's second", () => {
   g.press(2400); g.look(false, 2450); g.look(true, 2460);
   assert.equal(g.click(3600), false);              // the finger was down all the time
 });
+
+test("the five words stay for an hour, and rubbish is none", () => {
+  const s = storage(), w = core.shownWords(s), five = ["kit", "pepper", "cream", "admit", "render"];
+  assert.equal(w.get(NOW), null);
+  w.keep(five, NOW);
+  assert.deepEqual(w.get(NOW + 3599), five);
+  assert.equal(w.get(NOW + 3601), null);
+  for (const bad of ["{", "null", "[]", JSON.stringify({ words: five.slice(1), t: NOW }), JSON.stringify({ words: [...five.slice(1), "<b>"], t: NOW }), JSON.stringify({ words: five })]) {
+    s.setItem("zeus-root/words", bad);
+    assert.equal(w.get(NOW), null, bad);
+  }
+});

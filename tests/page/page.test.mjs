@@ -234,18 +234,42 @@ async function register() {
   assert.deepEqual([...new Set(await page.evaluate(() => window.madeWith))],
     ['{"authenticatorAttachment":"platform","residentKey":"required","userVerification":"required"}']);
   await store(await page.evaluate(() => window.madeFor));
-  const words = await page.locator(".words").innerText();
+  const shown = async () => (await page.locator(".words").innerText()).trim().split(/\s+/).join(" ");
+  const words = await shown();
   await screen("setup-words");
+  await page.setViewportSize({ width: 320, height: 780 });
+  await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; document.querySelector(".words span").textContent = "strategy"; });
+  assert.deepEqual(await page.evaluate(() => { const box = document.querySelector(".words").getBoundingClientRect();
+    return [...document.querySelectorAll(".words span")].map((e) => { const r = document.createRange(); r.selectNodeContents(e);
+      return [r.getClientRects().length, r.getBoundingClientRect().right <= box.right]; }); }), Array(5).fill([1, true]), "a word is never cut in two");
+  await page.setViewportSize({ width: 412, height: 860 });
+  await press("Check the keys");                           // too early: the words are not lost
+  await press("Show the five words again");
+  assert.notEqual(await shown(), "");
+  await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
   await desk("Is this your phone");
+  await open();                                            // nor by opening the page again
+  await shows("Finish at the PC");
+  assert.equal(await shown(), words);
+  await page.locator("summary").click();
+  await screen("setup-words-again");
   await root("answer", { text: "yes" });
   const said = (await desk("Type the five words the phone shows")).said.join("\n");
   assert.ok(!said.includes(words.split(/\s+/).slice(0, 2).join(" ")), "the PC does not show them");
   await root("answer", { text: words });
   await desk("Registered");
   assert.equal((await root("keys")).length, 5);
+  assert.ok(await page.evaluate(() => localStorage.getItem("zeus-root/words")));
+  await press("Check the keys");
+  await shows("The keys of this phone");
+  await page.getByRole("button", { name: BT }).click();
+  await page.getByText("Works", { exact: true }).waitFor({ timeout: 8000 });
+  assert.equal(await page.evaluate(() => localStorage.getItem("zeus-root/words")), null, "over once a key works");
 }
 
 test("the check of every key", async () => {
+  await open();
+  await shows("Zeus");
   await press("Check the keys");
   await shows("The keys of this phone");
   await page.getByRole("button", { name: BT }).click();

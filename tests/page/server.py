@@ -118,7 +118,13 @@ class Server:
         return {"said": self.said, "enrolled": self.enrolled}
 
     def do_waiting(self):
-        return reach._names(self.ctx)
+        """The runs that wait for a check-in. Their file is there before the script starts; the wait is what the result says."""
+        found = []
+        for run in reach._names(self.ctx):
+            res = logs.read_result(self.ctx, run)
+            if res is not None and res["state"] == "waiting":
+                found.append(run)
+        return found
 
     def do_lines(self):
         return [x for _, _, x, _ in logs.iter_run_lines(self.ctx)]

@@ -9,7 +9,8 @@ const HOST = location.hostname, ORIGIN = location.origin;
 const POLL_MS = 1000, CALL_MS = 8000, SILENT_MS = 4000;
 const main = document.getElementById("main"), live = document.getElementById("live");
 const memory = core.expMemory(storageOrThrower());
-const tries = core.tries(storageOrThrower()), myKeys = core.keyList(storageOrThrower());
+const tries = core.tries(storageOrThrower()), myKeys = core.keyList(storageOrThrower()),
+  five = core.shownWords(storageOrThrower());
 let list = null;                                          // { sha, actions: Map }
 let view = 0;                                             // goes up with every screen: a timer of an older one stops
 let dead = false;
@@ -173,6 +174,8 @@ async function open() {
     try { window_ = await call("enrol", {}); } catch (e) { if (e instanceof Silent) throw e; }
     if (view !== from) return;
     if (window_) return setup(window_);
+    const words = five.get(now());                         // a registration the PC may still be asking about
+    if (words && (refused || !WANTED) && !(waiting && waiting.run)) return compare(words);
     if (refused) throw refused;
     if (waiting.run) return follow(waiting.run, waiting);
     const mine = tries.latest(now(), 900);                 // handed over a moment ago, and root is still at it
@@ -394,6 +397,7 @@ function checkKeys() {
           try { res = await stateOf(run); } catch (e) { if (!(e instanceof Silent)) throw e; }
         }
         const works = res.state === "done";
+        if (works) five.drop();
         status.className = "state small " + (works ? "ok" : "bad");
         status.replaceChildren(icon(works ? "check" : "cross"), h("span", { class: "word" }, works ? "Works" : res.sentence || "Root has not answered."));
         handed = false;
@@ -406,6 +410,7 @@ function checkKeys() {
   show("The keys of this phone", h("p", {}, "There is one key for each action. A check asks for your fingerprint and runs nothing."),
     h("p", { class: "quiet" }, "Each check is one of the 10 tries this phone has in 10 minutes."),
     rows.length ? h("ul", {}, rows) : h("p", {}, "This browser does not know its keys (its data was cleared, perhaps)."),
+    five.get(now()) && button("Show the five words again", () => compare(five.get(now()) || []), "", "back"),
     rows.length ? null : h("p", { class: "quiet" }, "Looking for them takes " + list.actions.size + " tries."),
     rows.length ? null : button("Look for them", findKeys, "main"), homeButton());
 }
@@ -459,7 +464,9 @@ function setup(w) {
       await call("enrol", { sitting: w.sitting, code: code.value.replace(/\s/g, ""), label: name.value.trim(), keys: made });
       const words = await loadWords();
       myKeys.set(await Promise.all(made.map(async (k) => ({ ref: await core.keyRef(k.credentialId), action: k.action }))));
-      return compare(await core.checkWords(w.sitting, made.map((k, i) => ({ ...k, userId: wanted[i].userId })), words), () => { again("Type the code again. The keys are made already."); });
+      const check = await core.checkWords(w.sitting, made.map((k, i) => ({ ...k, userId: wanted[i].userId })), words);
+      five.keep(check, now());
+      return compare(check, () => { again("Type the code again. The keys are made already."); });
     } catch (e) {
       if (dead) return;
       if (e instanceof Refused && (e.status === 409 || e.status === 429)) {            // this registration is over: a new one needs a new page
@@ -503,16 +510,22 @@ async function loadWords() {
   } catch { throw new Silent(); }
 }
 
-function compare(words, wrongCode) {
+/** The owner's last steps. wrongCode: how to go back to the code, while this page still has the keys. */
+function compare(words, wrongCode = null) {
+  const again = h("p", {}, "At the PC, press Ctrl and C together. Then run ", h("b", {}, "sudo zeus-root enroll"), " again.");
   show("Finish at the PC", h("ol", { class: "todo" },
-    h("li", {}, h("p", {}, "The PC asks: is this your phone? Type ", h("b", {}, "yes"), " there.")),
-    h("li", {}, h("p", {}, "Type these five words there:"), h("p", { class: "card words" }, words.join(" "))),
+    h("li", {}, h("p", {}, "The PC shows a device and a login. Are they yours? Then type ", h("b", {}, "yes"), " there.")),
+    h("li", {}, h("p", {}, "Type these five words there, all on one line. Then press Enter:"),
+      h("p", { class: "card words" }, words.map((w) => [h("span", {}, w), " "]))),
     h("li", {}, h("p", {}, "Wait until the PC says “Registered”. Then press this:"), button("Check the keys", checkKeys, "main", "key"))),
   h("details", {}, h("summary", {}, "Something wrong?"),
-    h("h2", {}, "The PC says that the code is wrong"), h("p", {}, "You mistyped the 6 digits. Your fingerprints are kept."),
-    button("Type the code again", wrongCode),
-    h("h2", {}, "The PC says that the words did not match"), h("p", {}, "A typing slip? You have three tries. If you typed them right, "
-      + "the server did not get the keys this phone made. Stop, and do not try again before you know why.")));
+    h("h2", {}, "The PC says that the code is wrong"),
+    wrongCode ? [h("p", {}, "You mistyped the 6 digits. Your fingerprints are kept."), button("Type the code again", wrongCode)]
+      : h("p", {}, "Start again at the PC, as below."),
+    h("h2", {}, "The PC says that the words did not match"), h("p", {}, "After a typing slip, type them again: you have three tries. "
+      + "If you typed exactly these words, the server did not get the keys this phone made. Then stop until you know why."),
+    h("h2", {}, "You want to start again"), again),
+  wrongCode ? null : homeButton());
 }
 
 // --- the rules of the page itself ------------------------------------------------------------------------------------
