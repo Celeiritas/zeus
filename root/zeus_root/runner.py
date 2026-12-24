@@ -82,6 +82,7 @@ SENTENCES = {
     "undo-failed": "{title} failed, and its undo failed too",
     "key-checked": "This key checked out. Nothing ran.",
     "crashed": "Root stopped while {title} ran, so it may be half done; nothing was put back.",
+    "crashed-put-back": "Root stopped while {title} ran, so it may be half done; it is being put back.",
     "pause": "Zeus refused 3 tries; root changes are paused for an hour",
 }
 
@@ -382,7 +383,8 @@ def _crashed_result(ctx, run, loaded):
     if res is not None and res["state"] == "running":
         entry = loaded.actions.get(res["action"]) if loaded is not None else None
         title = entry.title if entry is not None else "This action"
-        logs.write_result(ctx, run, state="failed", sentence=sentence("crashed", title), undo_ran=False)
+        name = "crashed-put-back" if reach.put_back_due(ctx, run) else "crashed"
+        logs.write_result(ctx, run, state="failed", sentence=sentence(name, title), undo_ran=False)
 
 
 def _opened(s, path):

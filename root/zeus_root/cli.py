@@ -17,7 +17,7 @@ import sys
 import time
 
 from . import __version__, logs
-from .ctx import COMMAND_PATH, Ctx
+from .ctx import COMMAND_PATH, FAIL_PAUSE_S, Ctx
 
 USAGE = "usage: zeus-root run | reach-tick <run> | boot | version"
 
@@ -52,6 +52,8 @@ def main(argv, ctx=None):
             ctx = Ctx.system()
         except RuntimeError as e:
             _say(str(e))
+            if cmd == "run":
+                time.sleep(FAIL_PAUSE_S)
             return 1
     from . import reach, runner
     try:

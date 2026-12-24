@@ -1237,6 +1237,29 @@ class CliTest(RunnerCase):
         self.assertNotIn(rec["nonce"], err.getvalue())
         self.assertEqual(len(self.folder("work")), 1)        # waits for the next start
 
+    def test_a_failing_run_waits_and_the_others_do_not(self):
+        """The path unit starts a failing `run` again at once and has no start limit, so `run` itself waits 10 s."""
+        from zeus_root.ctx import FAIL_PAUSE_S
+        self.assertEqual(FAIL_PAUSE_S, 10)
+        self.ctx.fail_pause_s = FAIL_PAUSE_S
+        with mock.patch.object(cli.time, "sleep") as sleep, mock.patch.object(cli, "_say"):
+            with mock.patch.object(runner, "start", side_effect=OSError("disk")):
+                self.assertEqual(cli.main(["run"], self.ctx), 1)
+            self.assertEqual(sleep.call_args_list, [mock.call(10)])
+            self.assertEqual(cli.main(["run"], self.ctx), 0)
+            with mock.patch("zeus_root.reach.boot", side_effect=OSError("disk")):
+                self.assertEqual(cli.main(["boot"], self.ctx), 1)
+            self.assertEqual(sleep.call_count, 1)
+
+    def test_a_run_without_its_installation_waits_too(self):
+        """No gate account: the same endless restart would follow, so the same wait."""
+        with mock.patch.object(cli.time, "sleep") as sleep, mock.patch.object(cli, "_say"), \
+                mock.patch.object(cli, "_clear_environment"), mock.patch.object(cli.os, "geteuid", lambda: 0), \
+                mock.patch.object(cli.Ctx, "system", side_effect=RuntimeError("not installed")):
+            self.assertEqual(cli.main(["run"]), 1)
+            self.assertEqual(cli.main(["boot"]), 1)
+        self.assertEqual(sleep.call_args_list, [mock.call(10)])
+
     def test_clear_environment_keeps_path_only(self):
         with mock.patch.dict(os.environ, {"TZ": "Pacific/Chatham", "OPENSSL_CONF": "/tmp/x"}, clear=False):
             saved = dict(os.environ)

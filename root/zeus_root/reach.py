@@ -23,6 +23,7 @@ half done, no check-in can keep it, and it is put back at once ("root stopped wh
 
 A deadline is kept on two clocks: the wall clock, and the seconds since this boot, which nobody sets. Whichever passes
 first counts, so a wall clock that ran ahead when the wait began, and was set right since, no longer puts back late.
+The game's delay counts the same way, so no correction of the clock makes it longer than `reach_game_max_s`.
 """
 import contextlib
 import os
@@ -39,7 +40,8 @@ TIMER_TIMEOUT_S = 30
 # canon.require wants exactly these keys, so a wait left open by an older zeus-root would not read back after an
 # upgrade that changes them (boot and every runner start then stop on state.Broken): a change ships with a migration.
 DOC_SCHEMA = {"run": str, "action": str, "undo": str, "node_id": str, "login": str, "deadline": (int, float),
-              "remind_at": (int, float), "game_wait_start": (int, float, type(None)), "pending": dict,
+              "remind_at": (int, float), "game_wait_start": (int, float, type(None)),
+              "game_wait_boot": (int, float, type(None)), "pending": dict,
               "final": (str, type(None)), "armed": bool, "boot_id": (str, type(None)),
               "boot_deadline": (int, float, type(None))}
 FINALS = ("kept", "superseded")
@@ -122,8 +124,8 @@ def _passed(ctx, doc):
 def _write_wait(ctx, run, entry, seen, pending_line, armed):
     now, boot = ctx.now(), ctx.boot()
     doc = {"run": run, "action": entry.id, "undo": entry.undo, "node_id": seen["node_id"], "login": seen["login"],
-           "deadline": now + REACH_S, "remind_at": now + REMIND_S, "game_wait_start": None, "pending": pending_line,
-           "final": None, "armed": armed, "boot_id": boot[0] if boot else None,
+           "deadline": now + REACH_S, "remind_at": now + REMIND_S, "game_wait_start": None, "game_wait_boot": None,
+           "pending": pending_line, "final": None, "armed": armed, "boot_id": boot[0] if boot else None,
            "boot_deadline": boot[1] + REACH_S if boot else None}
     logs.assert_no_ids(doc)
     _save(ctx, doc)
@@ -189,9 +191,9 @@ def _finish(ctx, path, doc, final, loaded):
 
 def check_in(ctx, rec, loaded=None):
     """A check-in record (D3): True when its run waits, its deadline has not passed, and seen.node_id and seen.login
-    are the approver's (never for an armed file, whose script did not end); the run's line is written with reach `kept`, the result says done, the wait ends. False for
-    anything else (the runner logs it as garbage); the run still waits, and a late one is put back (review N1). A wait
-    a crash left half finished is finished as its file says."""
+    are the approver's (never for an armed file, whose script did not end); the run's line is written with reach
+    `kept`, the result says done, the wait ends. False for anything else (the runner logs it as garbage); the run still
+    waits, and a late one is put back (review N1). A wait a crash left half finished is finished as its file says."""
     path = _path(ctx, rec["run"])
     doc = _load(path)
     if doc is None or rec["seen"]["node_id"] != doc["node_id"] or rec["seen"]["login"] != doc["login"]:
@@ -203,12 +205,22 @@ def check_in(ctx, rec, loaded=None):
 
 
 def supersede(ctx, entry, loaded, run=None):
-    """After a done run of `entry` (`run`, whose own armed file is left alone): a waiting check of its pair, or of the same action, is superseded (S10), so a
-    put-back never undoes a newer run and at most one check waits per pair."""
+    """After a done run of `entry` (`run`, whose own armed file is left alone): a waiting check of its pair, or of the
+    same action, is superseded (S10), so a put-back never undoes a newer run and at most one check waits per pair."""
     names = {entry.id, entry.undo} - {None}
     for path, doc in waiting(ctx):
         if doc["action"] in names and doc["run"] != run:
             _finish(ctx, path, doc, "superseded", loaded)
+
+
+def put_back_due(ctx, run):
+    """Whether run's script was cut off (its reach file is still armed), so a put-back follows. A file that does not
+    read back answers True: its own tick says so, and nobody is told that nothing will be put back."""
+    try:
+        doc = _load(_path(ctx, run))
+    except state.Broken:
+        return True
+    return doc is not None and doc["armed"]
 
 
 def _title(loaded, action):
@@ -220,14 +232,31 @@ def _game_minutes(loaded):
     return max(1, round(loaded.cfg.reach_game_max_s / 60))
 
 
+def _game_waited(ctx, doc):
+    """How long this put-back has waited for a game, on whichever clock says longer; the first call notes the start on
+    both. A start later than now (the wall clock was set back) counts from now on, unless the boot clock knows."""
+    now, boot = ctx.now(), ctx.boot()
+    same_boot = boot is not None and doc["boot_id"] == boot[0]
+    if doc["game_wait_start"] is None:
+        _save(ctx, dict(doc, game_wait_start=now, game_wait_boot=boot[1] if same_boot else None))
+        return 0
+    waited = now - doc["game_wait_start"]
+    if same_boot and doc["game_wait_boot"] is not None:
+        return max(waited, boot[1] - doc["game_wait_boot"])
+    if waited < 0:
+        _save(ctx, dict(doc, game_wait_start=now))
+        return 0
+    return waited
+
+
 def _handle(ctx, path, doc, loaded, after_restart):
     """One waiting check at this moment: a file that says final is finished (never put back); otherwise nothing
-    before the deadline (an armed file has none: its start died); after it, put back, except while a game runs (the undo has game_check) for at most
-    reach_game_max_s from the first time one was seen running. True when a put-back ran."""
+    before the deadline (an armed file has none: its start died); after it, put back, except while a game runs (the
+    undo has game_check) for at most reach_game_max_s from the first time one was seen running. True when a put-back
+    ran."""
     if doc["final"] is not None:
         _finish(ctx, path, doc, doc["final"], loaded)
         return False
-    now = ctx.now()
     if not doc["armed"] and not _passed(ctx, doc):
         return False
     if after_restart:
@@ -236,11 +265,7 @@ def _handle(ctx, path, doc, loaded, after_restart):
     undo = loaded.actions.get(doc["undo"])
     if undo is not None and undo.game_check and loaded.cfg.reach_game_max_s > 0:
         if games.running(ctx, loaded.cfg.games) is not None:
-            started = doc["game_wait_start"]
-            if started is None or started > now:      # later than now: the wall clock was set back; count again
-                started = now
-                _save(ctx, dict(doc, game_wait_start=now))
-            if now - started < loaded.cfg.reach_game_max_s:
+            if _game_waited(ctx, doc) < loaded.cfg.reach_game_max_s:
                 return False
             put_back(ctx, path, doc, loaded, CRASHED if doc["armed"]
                      else "no check-in, after %d minutes of game" % _game_minutes(loaded))
@@ -352,7 +377,8 @@ def boot(ctx):
     others put back). Then, under lib/lock, with root's files loaded again (they may have broken while the timers
     started; review re-check M1): leftovers in work/ to quarantine (their nonce spent); every wait whose file says
     final is finished; every wait whose deadline passed is put back at once ("no check-in, after a restart": no
-    check-in could be trusted across the restart, and no game runs this early). Root's own files broken: no put-back
+    check-in could be trusted across the restart, and no game runs this early); any other wait gets its `waiting`
+    result again (/run is empty after a restart), so the phone can still check in. Root's own files broken: no put-back
     runs, the ticks put back once they are fixed. Returns the exit code: 1 when the lock was held elsewhere or root's
     files are broken; raises state.Broken on a reach file that does not read back."""
     from . import runner
@@ -374,4 +400,8 @@ def boot(ctx):
         for path, doc in waiting(ctx):
             if doc["final"] is not None or doc["armed"] or _passed(ctx, doc):
                 _handle(ctx, path, doc, loaded, True)
+            else:                         # results/ is empty after a restart: without this no phone could check in
+                logs.write_result(ctx, doc["run"], action=doc["action"], state="waiting",
+                                  started=doc["pending"].get("started"), deadline=iso(ctx, doc["deadline"]),
+                                  remind_at=iso(ctx, doc["remind_at"]))
     return 0

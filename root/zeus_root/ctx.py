@@ -16,6 +16,7 @@ from typing import Callable, NamedTuple, Optional
 GATE_ACCOUNT = "zeus-root-gate"
 COMMAND_PATH = "/usr/sbin:/usr/bin"
 LOCALTIME = "/etc/localtime"
+FAIL_PAUSE_S = 10                      # a `run` that failed waits this long before it exits (cli.py)
 ZONE_FILE_MAX = 64 * 1024              # a real zone file is a few KB
 
 
@@ -65,7 +66,7 @@ class Ctx:
         return cls(etc=Path("/etc/zeus-root"), run=Path("/run/zeus-root"), lib=Path("/var/lib/zeus-root"),
                    log=Path("/var/log/zeus-root"), libexec=Path("/usr/local/libexec/zeus-root"), proc=Path("/proc"),
                    root_uid=0, gate_uid=gate_uid, gate_gid=gate_gid, now=time.time, tz=server_zone(),
-                   cmd=run_command, ask=ask_terminal, boot=boot_clock, fail_pause_s=10)
+                   cmd=run_command, ask=ask_terminal, boot=boot_clock, fail_pause_s=FAIL_PAUSE_S)
 
 
 def server_zone(path=LOCALTIME):
