@@ -2,6 +2,7 @@
 
 zeus-root is not part of the `zeus` package and never imports it; the tests reach it by putting `root/` first on sys.path.
 """
+import contextlib
 import os
 import sys
 import unittest
@@ -257,7 +258,136 @@ class Phone:
                 "seen": dict({"login": self.key.login, "node": "phone", "node_id": self.key.node_id,
                               "ip": "192.0.2.9"}, **(seen or {}))}
 
+    def answer(self, began, **over):
+        """What the key page sends as `finish` for the gate's answer to `begin`: the phone signs its fields."""
+        rec = self.record(action=over.pop("action", None), nonce=began["nonce"], exp=began["exp"],
+                          list_sha=began["list"], **over)
+        return {k: rec[k] for k in ("nonce", "credentialId", "clientDataJSON", "authenticatorData", "signature",
+                                    "userHandle")}
+
     def check_in(self, run, **seen):
         return {"type": "reach", "run": run,
                 "seen": dict({"login": self.key.login, "node": "phone", "node_id": self.key.node_id,
                               "ip": "192.0.2.9"}, **seen)}
+
+
+# --- the gate -------------------------------------------------------------------------------------------------------
+
+PHONE_IP, SERVER_IP, PC_IP = "192.0.2.9", "192.0.2.1", "192.0.2.20"
+FIB_TRIE = """Main:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 0.0.0.0
+        /0 universe UNICAST
+     |-- 192.0.2.9
+        /32 link UNICAST
+Local:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 127.0.0.1
+        /32 host LOCAL
+     |-- 198.51.100.7
+        /32 host LOCAL
+     |-- 198.51.100.255
+        /32 link BROADCAST
+"""
+
+
+def whois(node_id="nTEST1CNTRL", name="phone", login="owner@example.com", **node):
+    """What `tailscale whois --json <address>` prints for a device (the fields of tailcfg.Node the gate reads, as in
+    Tailscale's source, and a few it does not)."""
+    import json
+    return json.dumps({"Node": dict({"ID": 1, "StableID": node_id, "Name": name + ".tailnet.example.",
+                                     "ComputedName": name, "Addresses": [PHONE_IP + "/32"], "User": 7}, **node),
+                       "UserProfile": {"ID": 7, "LoginName": login, "DisplayName": "Owner"}, "CapMap": None})
+
+
+def tailnet(ctx, devices=None):
+    """Make ctx answer the gate's questions: the server's own addresses (kernel and Tailscale), and who each device is.
+    ctx.proc/net/tcp and tcp6 are the real ones, so the check of the other end works on real connections."""
+    from zeus_root.ctx import CmdResult
+    net = ctx.proc / "net"
+    net.mkdir(exist_ok=True)
+    for name in ("tcp", "tcp6"):
+        if not os.path.lexists(net / name):
+            os.symlink("/proc/net/" + name, net / name)
+    (net / "fib_trie").write_text(FIB_TRIE)
+    (net / "if_inet6").write_text("20010db8000000000000000000000001 02 40 00 80     eth0\n")
+    ctx.cmd.answers[("/usr/bin/tailscale", "ip")] = CmdResult(0, SERVER_IP + "\n2001:db8:5::1\n", "")
+    for ip, answer in (devices if devices is not None else {PHONE_IP: whois()}).items():
+        ctx.cmd.answers[("/usr/bin/tailscale", "whois", "--json", ip)] = CmdResult(0, answer, "")
+
+
+class GateServer:
+    """The real gate on a real socket in a thread, and a client that writes requests the way Serve does."""
+
+    ORIGIN = "https://h.example:4443"
+
+    def __init__(self, ctx, folder, **gate):
+        import socket
+        import threading
+        from zeus_root_gate.server import Gate
+        from zeus_root_gate.store import Store
+        self.said = []
+        self.store = Store(folder, ctx.now, self.said.append)
+        self.gate = Gate(ctx, self.store, say=self.said.append, **gate)
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.thread = threading.Thread(target=self.gate.serve, args=(self.listener,), daemon=True)
+        self.thread.start()
+
+    def close(self):
+        import socket
+        if self.thread.is_alive():
+            self.gate.idle_s = 0
+            with contextlib.suppress(OSError):         # wakes its poll, which would wait up to 5 s
+                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+            self.thread.join(10)
+        self.listener.close()
+
+    def headers(self, body=b"", **over):
+        """The headers of a good request; a value of None leaves one out, a list sends it several times."""
+        h = {"Host": "h.example:4443", "Origin": self.ORIGIN, "Sec-Fetch-Site": "same-origin",
+             "Content-Type": "application/json", "Content-Length": str(len(body)),
+             "X-Forwarded-For": PHONE_IP, "Tailscale-User-Login": "owner@example.com"}
+        h.update({k.replace("_", "-"): v for k, v in over.items()})
+        out = []
+        for k, v in h.items():
+            out += [(k, x) for x in (v if isinstance(v, list) else [] if v is None else [v])]
+        return out
+
+    def raw(self, data, timeout=10):
+        """Send bytes, read to the end. (status, headers as a list of pairs, body bytes); status None: no answer."""
+        import socket
+        with socket.create_connection(("127.0.0.1", self.port), timeout=timeout) as s:
+            try:
+                s.sendall(data)
+            except OSError:
+                pass
+            return read_answer(s)
+
+    def request(self, path, body=b"", method="POST", **over):
+        data = body if isinstance(body, bytes) else __import__("json").dumps(body).encode()
+        head = ["%s %s HTTP/1.1" % (method, path)] + ["%s: %s" % kv for kv in self.headers(data, **over)]
+        return self.raw("\r\n".join(head).encode("latin-1") + b"\r\n\r\n" + data)
+
+    def call(self, name, body=None, **over):
+        """(status, the answer as an object) of one call."""
+        import json
+        status, _, data = self.request("/" + name, {} if body is None else body, **over)
+        return status, json.loads(data) if data else None
+
+
+def read_answer(s):
+    data = b""
+    while True:
+        try:
+            chunk = s.recv(65536)
+        except ConnectionError:
+            break
+        if not chunk:
+            break
+        data += chunk
+    if not data:
+        return None, [], b""
+    head, _, body = data.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    return int(lines[0].split()[1]), [tuple(x.split(": ", 1)) for x in lines[1:]], body
