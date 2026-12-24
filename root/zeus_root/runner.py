@@ -79,6 +79,7 @@ SENTENCES = {
     "failed-undone": "{title} failed after it changed something, and it was put back.",
     "failed-undo-failed": "{title} failed after it changed something, and putting it back failed too.",
     "no-watch": "{title} did not start, because its put-back could not be prepared. Nothing ran.",
+    "no-log": "{title} did not start, because its log could not be written. Nothing ran.",
     "not-back": "{title}: the service did not come back up",
     "undo-failed": "{title} failed, and its undo failed too",
     "key-checked": "This key checked out. Nothing ran.",
@@ -94,6 +95,10 @@ class ScriptOutcome(NamedTuple):
     secs: float
     timed_out: bool         # its limit ran out and its whole process group was killed
     started: bool           # False when it could not start at all (exit 127 then; a script's own 127 says True)
+
+
+class NoLog(OSError):
+    """The run's log cannot be opened (a full disk), so its script was not started."""
 
 
 class Loaded(NamedTuple):
@@ -218,9 +223,9 @@ def run_entry(ctx, entry, run, limit_s, log_path):
         raise refusal("script-changed", entry.title)
     try:
         fd = os.open(log_path, _LOG_OPEN, 0o644)
-    except OSError:
+    except OSError as e:
         if not run.startswith("u"):
-            raise
+            raise NoLog(*e.args) from None
         log_path = os.devnull
         fd = os.open(log_path, os.O_WRONLY | getattr(os, "O_CLOEXEC", 0))
     try:
@@ -610,6 +615,11 @@ def _run(s, rec, run, entry, v):
         logs.write_result(ctx, run, state="stopped", sentence=r.sentence)
         _attend(ctx, r, run)
         return
+    except NoLog:                     # nor did it start here: nothing to put back. The unit fails, as on any full disk
+        if armed:
+            reach.disarm(ctx, run)
+        logs.write_result(ctx, run, state="stopped", sentence=sentence("no-log", entry.title))
+        raise
     line.update({"exit": out.exit, "secs": out.secs, "staged": out.staged, "timed_out": out.timed_out,
                  "undo_ran": False})
     if out.exit == 0 and not out.timed_out:
@@ -641,9 +651,10 @@ def _run(s, rec, run, entry, v):
     if undo_out is not None:
         line["undo"] = {"run": undo_run_id(run), "action": entry.undo, "exit": undo_out.exit, "secs": undo_out.secs,
                         "timed_out": undo_out.timed_out}
-    logs.append_run(ctx, line)
+    # the result first, as in a put-back: when the line cannot be written, it still says that the undo ran
     logs.write_result(ctx, run, state="failed", undo_ran=undo_ran, undo_ok=undo_ok,
                       sentence=sentence("failed-undone" if undo_ok else "failed-undo-failed", entry.title))
+    logs.append_run(ctx, line)
     if armed:                         # last: a crash before this runs the undo once more, which changes nothing
         reach.disarm(ctx, run)
     if not undo_ok:

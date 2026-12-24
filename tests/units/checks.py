@@ -19,7 +19,8 @@ LIBEXEC, GATE_DIR = "/usr/local/libexec/zeus-root", "/usr/local/libexec/zeus-roo
 sys.path[:0] = [str(REPO), str(REPO / "root")]
 
 SCRIPTS = {"restart-bluetooth": "echo ZEUS_STEP=1/1 Restarting\necho ZEUS_STAGE=change\n/usr/bin/systemctl is-active -q tailscaled",
-           "close-media-lan": "echo ZEUS_STAGE=change\necho closed > /etc/ports\n[ ! -e /etc/slow ] || sleep 60",
+           "close-media-lan": "echo ZEUS_STAGE=change\necho closed > /etc/ports\n[ ! -e /etc/slow ] || sleep 60\n"
+                              "[ ! -e /etc/stubborn ] || { trap '' TERM; touch /etc/started; sleep 6; echo closed > /etc/ports; }",
            "open-media-lan": "echo ZEUS_STAGE=change\necho open > /etc/ports"}
 
 
@@ -355,6 +356,15 @@ def killed(c, phones):
     c.that("the script died with it", not sh("pgrep", "-f", "sleep 60").stdout)
     c.that("the inbox is still watched", watch() == "active")
     os.unlink("/etc/slow")
+    Path("/etc/stubborn").touch()                      # only root's program dies; the script would go on for a while
+    run = approve(phones, "close-media-lan")
+    until(lambda: Path("/etc/started").exists())
+    sh("systemctl", "kill", "--kill-whom=main", "--signal=KILL", "zeus-root-run.service")
+    until(lambda: state_of(run) == "undone")
+    time.sleep(7)
+    c.that("a script that ignores a polite stop dies too, before the put-back", (state_of(run), Path("/etc/ports").read_text())
+           == ("undone", "open\n"), state_of(run))
+    os.unlink("/etc/stubborn")
     run = approve(phones, "restart-bluetooth")
     until(lambda: state_of(run) in ("done", "refused"))
     c.that("and the next action runs", state_of(run) == "done", state_of(run))
