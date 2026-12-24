@@ -89,10 +89,11 @@ def _when(s):
         return None
 
 
-def lock_held():
-    """Does a deploy-run hold Zeus's lock now? It holds it for as long as it lives (zeus/queue.py lock_held(), the same)."""
+def lock_held(rid):
+    """Does this request's deploy-run live? It holds a lock of its own for as long as it does (zeus/queue.py run_lock()
+    and lock_held(), the same)."""
     try:
-        f = open(data() / "lock", "rb")
+        f = open(data() / "runs" / (rid + ".lock"), "rb")
     except OSError:
         return False
     with f:
@@ -328,14 +329,20 @@ def snapshot(now=None):
     """Everything the page shows, from files only. Nothing is written."""
     now = now or datetime.now(timezone.utc).astimezone()
     q = data() / "queue"
-    held = lock_held()                      # before the records: a run that ends in between was still running
     waiting, deploying, ended, real, repeats = [], [], [], [], []
     for rec in _records(q):                 # Zeus keeps what waits and what runs here, everything else in .done/
+        name = rec["id"] + ".json"
+        if (q / ".done" / name).exists():   # it ended; a kill kept this older copy (zeus/queue.py write())
+            continue
         if rec.get("state") in RUNNING:
-            why = run_ended(rec, now, held)
-            if why:                         # a reboot or a kill in the middle: shown as failed, nothing is written
+            why = run_ended(rec, now, lock_held(rec["id"]))
+            seen = _read(q / name) if why else rec
+            if not seen or seen.get("state") not in RUNNING:    # it ended between the two looks: it is in .done/ now
+                continue
+            if why and seen["state"] == rec["state"]:           # a reboot or a kill: shown as failed, nothing is written
                 ended.append(dict(rec, state="failed", reason=why))
             else:
+                rec = seen
                 lines = log_tail(rec["id"], 15)
                 deploying.append(dict(rec, stages=stages(rec, lines), tail=lines))
         elif rec.get("state") in WAITING:

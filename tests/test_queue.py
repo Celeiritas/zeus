@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from zeus import config, deploy, queue
+from zeus import commands, config, deploy, queue
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "examples" / "repos.example.json"
@@ -429,6 +429,40 @@ class QueueTest(unittest.TestCase):
         self.message(new, version="4.9.1")                     # nobody holds the lock any more: that run was cut off
         self.assertEqual(self.run_queue(now=NOW + timedelta(hours=1))[0][0]["state"], "pending")
 
+    def test_a_dead_yes_never_hides_a_request(self):
+        """The yes was given and the server went down before the deploy began. While another repository deploys later, the
+        shared lock is held, but not by this run."""
+        self.message(self.remote.commit("4.9.0"))
+        card = self.run_queue()[0][0]
+        for state in queue.RUNNING:
+            self.store.write(dict(card, state=state, approval={"at": queue.stamp(NOW)}, deploy={"run_started": queue.stamp(NOW)}))
+            self.message(card["sha"])
+            with queue.Lock(self.data / "lock"):
+                rec = self.run_queue(now=NOW + timedelta(hours=1))[0][0]
+            self.assertEqual(rec["state"], "pending", state)
+            self.store.advance(dict(rec, state="declined"))
+            self.message(card["sha"])
+            with queue.Lock(self.store.run_lock(card["id"])):          # this run lives, however long it waits or takes
+                rec = self.run_queue(now=NOW + timedelta(hours=1))[0][0]
+            self.assertEqual((rec["state"], rec["repeat"]), ("refused", "deploying"), state)
+
+    def test_an_ended_record_wins_over_what_a_kill_left_behind(self):
+        """write() puts the new file down and then takes the old one away; a kill in between leaves both."""
+        sha = self.remote.commit("4.9.0")
+        for before, after in (("pending", "declined"), ("deploying", "deployed")):
+            self.message(sha)
+            rec = self.run_queue()[0][0]
+            old = self.store.write(dict(rec, state=before))
+            with mock.patch.object(Path, "unlink", side_effect=SystemExit("killed")), self.assertRaises(SystemExit):
+                self.store.write(dict(rec, state=after))
+            self.assertEqual(json.loads((self.store.queue / (rec["id"] + ".json")).read_text())["state"], before, "both are there")
+            self.assertEqual(self.store.read(rec["id"])["state"], after)
+            self.assertEqual((self.store.pending(queue.WAITING + queue.RUNNING), self.store.runs(NOW)), ([], ([], [])))
+            with self.assertRaises(queue.Moved):
+                self.store.advance(dict(old, state="approved" if before == "pending" else "failed"))
+            for folder in (self.store.queue, self.store.done):
+                (folder / (rec["id"] + ".json")).unlink()
+
     def test_a_newer_commit_still_asks_during_a_deploy(self):
         self.message(self.remote.commit("4.9.0"))
         card = self.run_queue()[0][0]
@@ -449,11 +483,49 @@ class QueueTest(unittest.TestCase):
         self.assertEqual([r["state"] for r in recs], ["refused", "refused", "refused", "pending"])
         self.assertIn("app-1.json: it cannot be kept as a record", recs[0]["reason"])
 
+    def test_no_shape_of_a_message_stops_the_queue_or_status(self):
+        sha = self.remote.commit("4.9.0")
+        good = json.loads(self.message(sha).read_text())
+        (self.store.requests / ("app-%s.json" % sha[:7])).unlink()
+        odd = [dict(good, **{k: v}) for k in good for v in (5, None, [1], {"a": 1}, "x" * 300, True) if k != "type"]
+        odd += [dict(good, repo="you/" + "a" * 300), dict(good, sha=["a" * 40]), dict(good, changelog=["ok", 5])]
+        for i, msg in enumerate(odd):
+            (self.store.requests / ("app-%03d.json" % i)).write_text(json.dumps(msg))
+        (self.store.requests / ("n" * (240 if os.name != "nt" else 60) + ".json")).write_text("{}")
+        (self.store.requests / "zz.json").write_text(json.dumps(good))
+        with mock.patch.object(queue.Fetch, "run", lambda f: setattr(f, "error", "no fetch in this test")):
+            recs, out = self.run_queue()
+        self.assertEqual(len(recs), len(odd) + 2)
+        self.assertEqual({r["state"] for r in recs}, {"refused"})
+        for r in recs:
+            self.assertLess(len(r["id"]), 100)
+            for k in ("repo", "sha", "previous"):
+                self.assertIsInstance(r[k], (str, type(None)), k)
+            self.assertTrue(all(isinstance(l, str) for l in r["changelog"]) and all(isinstance(r[k], str) for k in ("subject", "version", "checks")))
+        self.store.write(dict(recs[0], id="20261021-100000-app-old", sha=5, version=[1], repo=7))      # kept by an older Zeus
+        self.assertIn("refused", commands.text(commands.status(self.store, self.cfg, now=NOW)))
+
+    def test_an_error_on_one_message_leaves_the_next_ones_their_turn(self):
+        sha = self.remote.commit("4.9.0")
+        self.message(sha).rename(self.store.requests / "app-1.json")
+        self.message(sha).rename(self.store.requests / "app-2.json")
+        real, seen = queue.one, []
+
+        def one(store, cfg, path, *a):
+            seen.append(path.name)
+            if path.name == "app-1.json":
+                raise KeyError("anything")
+            return real(store, cfg, path, *a)
+        with mock.patch.object(queue, "one", one):
+            recs, out = self.run_queue()
+        self.assertEqual([r["state"] for r in recs], ["refused", "pending"])
+        self.assertIn("app-1.json", recs[0]["reason"])
+
     def test_a_request_only_moves_along_the_table(self):
         self.message(self.remote.commit("4.9.0"))
         rec = self.run_queue()[0][0]
         for now, to, allowed in (("pending", "approved", True), ("held", "declined", True), ("held", "pending", True),
-                                 ("pending", "deploying", False), ("approved", "approved", False), ("approved", "superseded", False),
+                                 ("approved", "declined", True), ("deploying", "declined", False), ("pending", "deploying", False), ("approved", "approved", False), ("approved", "superseded", False),
                                  ("deploying", "failed", True), ("deploying", "pending", False), ("declined", "approved", False),
                                  ("superseded", "pending", False), ("failed", "approved", False)):
             self.store.write(dict(rec, state=now))

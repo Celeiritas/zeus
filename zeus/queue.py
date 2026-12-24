@@ -18,15 +18,17 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 PENDING = "pending"
 WAITING = ("pending", "held")      # held: approved by the owner, Janus failed to answer; approvable again
 RUNNING = ("approved", "deploying")
-START_S = 120                      # after the yes, a deploy-run may take this long to start and take the lock
+START_S = 120                      # after the yes, a deploy-run may take this long to start and take its lock
 # Terminal states live in queue/.done/ (never deleted); waiting and running records sit in queue/ itself.
 DONE = ("refused", "superseded", "expired", "declined", "deployed", "failed", "rolled-back")
 # The life of a request: which state may follow which. Every change of a record that exists goes through Store.advance(),
-# so what ended stays ended, and one yes is one deploy.
+# so what ended stays ended, one yes is one deploy, and a no wins until the deploy begins.
 _WAITS = ("pending", "held", "approved", "declined", "refused", "superseded", "expired")
-NEXT = {"pending": _WAITS, "held": _WAITS, "approved": ("deploying",), "deploying": ("deployed", "failed", "rolled-back")}
+NEXT = {"pending": _WAITS, "held": _WAITS, "approved": ("deploying", "declined"),
+        "deploying": ("deployed", "failed", "rolled-back")}
 CUT_OFF = "the deploy was cut off before it ended"
 MESSAGE_MAX = 64 * 1024
+NAME_MAX = 60                      # of the repository's name in an id
 STAGED_ONLY = ("%s is a staged-pack repository: its deploys come only from a pack staged on the server and "
                "`zeus stage-request` (docs/design.md §15); nothing was fetched")
 INSTALLED = "already installed"
@@ -119,13 +121,19 @@ class Store:
         yes or Janus: the queue would stop for as long as they take. It does not nest."""
         return Lock(self.data / "queue.lock")
 
+    def run_lock(self, id):
+        """The lock a deploy-run holds for as long as it lives, from before it waits for its turn: the sign of life of
+        this one run, whatever other repositories do meanwhile."""
+        return self.data / "runs" / (id + ".lock")
+
     def make_folders(self):
         for p in (self.requests, self.queue, self.done, self.mirrors):
             p.mkdir(parents=True, exist_ok=True)
 
     def write(self, rec):
         """Write a record where its state says it lives, atomically, and remove it from the other folder. For a new record;
-        one that exists changes through advance() or note()."""
+        one that exists changes through advance() or note(). A kill between the two steps leaves both files: the one in
+        .done/ counts, here and on the Throne."""
         here, there = (self.done, self.queue) if rec["state"] in DONE else (self.queue, self.done)
         tmp = here / (rec["id"] + ".json.tmp")
         tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
@@ -137,7 +145,7 @@ class Store:
         return rec
 
     def read(self, id):
-        for folder in (self.queue, self.done):
+        for folder in (self.done, self.queue):
             p = folder / (id + ".json")
             if p.is_file():
                 return json.loads(p.read_text(encoding="utf-8"))
@@ -168,6 +176,8 @@ class Store:
         for p in sorted(self.queue.glob("*.json"), reverse=True):
             if p.name.startswith("ask-"):       # the decision inbox's records (zeus/asks.py) share the folder
                 continue
+            if (self.done / p.name).exists():   # it ended; a kill kept this older copy (write())
+                continue
             try:
                 rec = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, ValueError):       # gone since the listing (a deploy just ended), or broken
@@ -177,18 +187,22 @@ class Store:
         return recs
 
     def runs(self, now=None):
-        """(running, cut off): the approved and deploying records, newest first. A deploy-run holds <data>/lock for as
-        long as it lives, so once the start is over, a record without that lock belongs to a run that a reboot or a kill
-        ended. Those come back as failed, with the reason; the record itself is not changed. The Throne goes by the same
-        rule (plugin/plugin.py, run_ended())."""
-        now, held = now or now_local(), lock_held(self.data / "lock")
+        """(running, cut off): the approved and deploying records, newest first. A deploy-run holds its own lock
+        (run_lock) for as long as it lives, so once the start is over, a record without it belongs to a run that a reboot
+        or a kill ended. Those come back as failed, with the reason; the record itself is not changed. The Throne goes by
+        the same rule (plugin/plugin.py, run_ended())."""
+        now = now or now_local()
         running, cut = [], []
         for rec in self.pending(RUNNING):
-            why = run_ended(rec, now, held)
-            if why:
-                cut.append(dict(rec, state="failed", reason=why))
-            else:
+            why = run_ended(rec, now, lock_held(self.run_lock(rec["id"])))
+            if why is None:
                 running.append(rec)
+                continue
+            seen = self.read(rec["id"]) or rec
+            if seen["state"] == rec["state"]:
+                cut.append(dict(rec, state="failed", reason=why))
+            elif seen["state"] in RUNNING:      # it went on between the two looks, so it lives
+                running.append(seen)
         return running, cut
 
     def history(self):
@@ -216,6 +230,7 @@ class Store:
                     history=[h for h in history if _entry(h)])
 
     def new_id(self, name, sha7, t):
+        name = re.sub(r"[^A-Za-z0-9._-]", "", name)[:NAME_MAX] or "request"        # it becomes a file name
         base = "%s-%s-%s" % (t.strftime("%Y%m%d-%H%M%S"), name, sha7)
         id, n = base, 1
         while (self.queue / (id + ".json")).exists() or (self.done / (id + ".json")).exists():
@@ -232,7 +247,7 @@ def _entry(e):
 
 
 def run_ended(rec, now, held):
-    """Why an approved or deploying record is not running any more, or None while it is. held: somebody has the lock."""
+    """Why an approved or deploying record is not running any more, or None while it is. held: its deploy-run has its lock."""
     run = rec.get("deploy") if isinstance(rec.get("deploy"), dict) else {}
     if run.get("started") is False:
         return "approved, but the deploy did not start: %s" % run.get("error")
@@ -372,9 +387,13 @@ def process(store, cfg, now=None, out=None):
             continue
         try:
             rec = one(store, cfg, path, now, out)
-        except (ValueError, OverflowError, RecursionError) as e:       # a date or a text no record can hold; the next ones wait
-            rec = store.write(_record(store.new_id("request", "nosha", now), None, now, cfg, state="refused",
-                                      reason="%s: it cannot be kept as a record (%s)" % (ascii(path.name)[1:-1], type(e).__name__)))
+        except Exception as e:                  # whatever one message does, the ones behind it get their turn
+            why = "%s: it cannot be kept as a record (%s)" % (ascii(path.name)[1:-1], type(e).__name__)
+            try:
+                rec = store.write(_record(store.new_id("request", "nosha", now), None, now, cfg, state="refused", reason=why))
+            except Exception as again:          # not the message's fault (a full disk): keep it for the next run
+                out("warning: %s; it stays in requests/ (%s)" % (why, again))
+                continue
         written.append(rec)
         try:
             path.unlink()
@@ -498,12 +517,14 @@ def _replaced(rec, by):
 
 def _record(rid, msg, now, cfg, state=PENDING, reason=None, repeat=None):
     msg = msg or {}
+    text = lambda k: msg.get(k) if isinstance(msg.get(k), str) else None       # a refused message can hold anything
+    lines = msg.get("changelog") if isinstance(msg.get("changelog"), list) else []
     seen = parse_time(msg.get("seen")) or now
     hours = cfg.expire_hours if cfg else config.DEFAULTS["expire_hours"]
     rec = {"id": rid, "action": "deploy", "state": state,
-           "repo": msg.get("repo"), "sha": msg.get("sha"), "previous": msg.get("previous"),
-           "subject": msg.get("subject") or "", "version": msg.get("version") or "", "checks": msg.get("checks") or "none",
-           "changelog": list(msg.get("changelog") or []), "files": None, "rules_changed": [],
+           "repo": text("repo"), "sha": text("sha"), "previous": text("previous"),
+           "subject": text("subject") or "", "version": text("version") or "", "checks": text("checks") or "none",
+           "changelog": [l for l in lines if isinstance(l, str)], "files": None, "rules_changed": [],
            "seen": stamp(seen), "expires": stamp(seen + timedelta(hours=hours)),
            "verified": {"on_main": False, "at": None}, "approval": None, "deploy": None}
     if reason:
@@ -539,7 +560,7 @@ def listing(store, now=None):
 
 def line(rec):
     """One line for the terminal: id, state, and the reason or the summary."""
-    what = "%s %s" % (rec.get("repo") or "?", rec.get("version") or (rec.get("sha") or "")[:7])
+    what = "%s %s" % (rec.get("repo") or "?", rec.get("version") or str(rec.get("sha") or "")[:7])
     if rec["state"] == PENDING:
         files = rec.get("files")
         extra = ", %d file%s" % (files, "" if files == 1 else "s") if isinstance(files, int) else ""

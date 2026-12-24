@@ -117,27 +117,41 @@ class ThronePluginTest(unittest.TestCase):
             for held in (False, True):
                 page = self.p.snapshot(self.now)
                 if held:
-                    with queue.Lock(self.data / "lock"):
+                    with queue.Lock(queue.Store(self.data).run_lock("20261021-090000-argus-ui-aaaaaaa")):
                         page, doc = self.p.snapshot(self.now), commands.status(queue.Store(self.data), None, self.now)
                     alive = (run or {}).get("started") is not False
                 else:
-                    doc = commands.status(queue.Store(self.data), None, self.now)
+                    with queue.Lock(self.data / "lock"):        # another repository deploys: says nothing about this one
+                        page, doc = self.p.snapshot(self.now), commands.status(queue.Store(self.data), None, self.now)
                 self.assertEqual([len(page["deploying"]), len(doc["deploying"])], [int(alive)] * 2, (state, run, held))
                 self.assertEqual([(r["state"], r["reason"]) for r in page["history"]], [(r["state"], r["reason"]) for r in doc["history"]])
                 self.assertEqual([r["state"] for r in page["history"]], [] if alive else ["failed"], (state, run, held))
             self.assertEqual(path.read_bytes(), before, "a read writes nothing")
 
-    def test_a_deploy_that_ends_while_the_page_is_read_is_not_called_cut_off(self):
-        self.rec("20261021-090000-argus-ui-aaaaaaa", state="deploying", deploy={"run_started": stamp(self.now - timedelta(hours=1))})
-        lock, real = queue.Lock(self.data / "lock").__enter__(), self.p._records
+    def test_a_deploy_that_moves_on_while_the_page_is_read_is_not_called_cut_off(self):
+        rid, long_ago = "20261021-090000-argus-ui-aaaaaaa", {"run_started": stamp(self.now - timedelta(hours=1))}
+        for before, after, want in (("deploying", "deployed", ([], ["deployed"])), ("approved", "deploying", (["deploying"], []))):
+            for look in ("page", "status"):
+                self.rec(rid, state=before, deploy=long_ago)
+                store = queue.Store(self.data)
+                module = self.p if look == "page" else queue
 
-        def records(folder):                                   # the record is read, then the run ends and lets go
-            recs = list(real(folder))
-            lock.__exit__()
-            return recs
-        with mock.patch.object(self.p, "_records", records):
+                def ended(*a):                                 # the record was read; now the run moves on, then the look at its lock
+                    self.rec(rid, state=after, deploy=long_ago)
+                    return False
+                with mock.patch.object(module, "lock_held", ended):
+                    s = self.p.snapshot(self.now) if look == "page" else commands.status(store, None, self.now)
+                self.assertEqual(([r["state"] for r in s["deploying"]], [r["state"] for r in s["history"]]), want, look)
+
+    def test_the_page_skips_what_a_kill_left_behind(self):
+        rid = "20261021-090000-argus-ui-aaaaaaa"
+        for before, after in (("pending", "declined"), ("deploying", "deployed")):
+            left = self.rec(rid, state=before).read_bytes()
+            self.rec(rid, state=after)
+            (self.data / "queue" / (rid + ".json")).write_bytes(left)
             s = self.p.snapshot(self.now)
-        self.assertEqual((len(s["deploying"]), s["history"]), (1, []))
+            self.assertEqual((s["waiting"], s["deploying"], [r["state"] for r in s["history"]]), ([], [], [after]))
+            (self.data / "queue" / (rid + ".json")).unlink()
 
     def test_repeat_requests_never_push_history_off_the_page(self):
         self.rec("20261021-090000-argus-ui-aaaaaaa", state="failed", reason="the build failed")

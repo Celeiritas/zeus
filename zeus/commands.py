@@ -82,7 +82,7 @@ def request(store, cfg, repo_key, now=None, out=None, again=False):
 
 
 def decline(store, rid, reason, user=None, ip=None, now=None, out=None):
-    """A waiting request (pending or held) → declined, with a signed line in the approvals log and no Janus call. Returns
+    """A waiting request (pending or held), or one whose deploy has not begun (approved) → declined, with a signed line in the approvals log and no Janus call. Returns
     the exit status."""
     now = now or queue.now_local()
     out = out or (lambda s: None)
@@ -98,7 +98,7 @@ def decline(store, rid, reason, user=None, ip=None, now=None, out=None):
         if rec is None:
             out("zeus decline: no request %s." % rid)
             return 1
-        if rec["state"] not in queue.WAITING:
+        if "declined" not in queue.NEXT.get(rec["state"], ()):
             out("zeus decline: %s is %s, not pending; only a waiting request can be declined." % (rid, rec["state"]))
             return 1
         try:
