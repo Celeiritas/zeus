@@ -324,8 +324,9 @@ def _day(iso, now):
 
 
 def status_line(waiting, live, opened=(), now=None):
-    """One sentence: questions, deploys that need a yes, old requests (older than what runs; they expire by
-    themselves; "Nothing needs your yes" without a question or a deploy), and per repository the version that runs ("running") or, when nothing answers, Zeus's last deploy."""
+    """One sentence: questions and deploys that need a yes (or "Nothing needs your yes"), old requests (older than what
+    runs; they expire by themselves), and per repository the version that runs ("running") or, when nothing answers,
+    Zeus's last deploy."""
     now = now or datetime.now(timezone.utc).astimezone()
     old = [r for r in waiting if r.get("stale")]
     n, q = len(waiting) - len(old), len(opened)

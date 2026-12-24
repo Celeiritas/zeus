@@ -16,6 +16,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+from zeus import config, queue
+
 R = Path(__file__).resolve().parent.parent
 SHA, PREV = "a" * 40, "b" * 40
 
@@ -134,10 +136,6 @@ class ThronePluginTest(unittest.TestCase):
         self.rec("20261021-090001-hermes-aaaaaab", repo="you/hermes")
         self.assertEqual(self.p.get("status", {}, Ctx())[1]["action"], "Review 2 deploys")
         self.assertLessEqual(len(self.p.home_status()["action"]), 32)
-
-    def test_what_is_already_installed_needs_nobody(self):
-        self.rec("20261021-090000-argus-ui-aaaaaaa", state="refused", folder="queue/.done", reason="already installed")
-        self.assertEqual(self.p.get("status", {}, Ctx())[1], {"line": "Nothing needs your yes", "needs": False, "action": "", "count": 0})
 
     def test_log_endpoint(self):
         self.assertEqual(self.p.get("log", {"id": ["../../etc/passwd"]}, Ctx())[0], 400)
@@ -406,6 +404,21 @@ class ThronePluginTest(unittest.TestCase):
         clock[0] += 2
         self.assertEqual(self.p.snapshot(self.now)["deployed"][0]["running"], {"version": "4.37.0"}, "asked again after 30 s")
         self.assertEqual(len(asked), 2)
+
+    def test_a_request_for_what_is_installed_needs_nobody(self):
+        """From Hermes's message to Home: the commit Zeus deployed last, and the program answers with its version."""
+        port, _ = self.health_server(lambda path: (200, {}, b'{"version": "4.36.0"}'))
+        self.state("4.36.0")
+        cfg = config.Config(Path(os.environ["ZEUS_CONFIG"]))
+        cfg.repos["you/argus-ui"] = config.Repo("you/argus-ui", {"url": str(self.tmp / "nowhere.git"),
+                                                                 "health": {"http": "http://127.0.0.1:%d/api/health" % port}})
+        (self.data / "requests").mkdir()
+        (self.data / "requests" / "argus-ui-aaaaaaa.json").write_text(json.dumps(
+            {"type": "deploy-request", "repo": "you/argus-ui", "sha": SHA, "previous": PREV, "version": "4.36.0"}), encoding="utf-8")
+        [rec] = queue.process(queue.Store(self.data), cfg)
+        self.assertEqual((rec["state"], rec["reason"]), ("refused", "already installed"))
+        self.assertEqual(self.p.get("status", {}, Ctx())[1],
+                         {"line": "Nothing needs your yes · argus-ui 4.36.0 deployed", "needs": False, "action": "", "count": 0})
 
     def test_a_request_older_than_what_runs_is_stale_and_needs_nobody(self):
         port, _ = self.health_server(lambda path: (200, {}, b'{"version": "4.36.0"}'))
