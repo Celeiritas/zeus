@@ -18,6 +18,15 @@ Zeus asks only for real decisions. The hold, "one yes for one exact commit" and 
   - **A health check has 5 seconds in all** and follows no redirect. One slow program could hold up every request.
   - **Repeat requests are counted apart** and no longer push real history off the page or out of `zeus status`. They carry a field, `repeat`; nothing goes by the words of the reason any more.
   - **A broken state file** no longer stops `zeus request` or a deploy: its shape is checked in one place, and what is broken counts as not there.
+- **Fixes from the second outside review** (same version, before merge). The first three were in every version before this one too.
+  - **One table says how a request may change** (`NEXT` in `zeus/queue.py`), and every change is checked against the record on disk, under one lock.
+  - **An older commit never replaces a newer request,** whatever order they arrive in, also for staged packs.
+  - **A request that is held** (Janus could not answer) counts as needing the owner's yes: `zeus status` lists it, Home counts it, and it can be declined.
+  - **A yes counts only for a request that still waits when Janus has answered.** A commit that was declined or replaced meanwhile is not deployed, two approvals at once start one deploy, and a yes is no longer lost to a newer request.
+  - **No needless card during a deploy** for the commit it installs, or for an older one that would undo it.
+  - **A deploy that was cut off** is closed by the next deploy of any repository, and a clock that was set back does not make it look alive.
+  - **The Throne offers no Roll back** to an entry of the state file that Zeus would not use.
+  - **One message that no record can hold** is refused and no longer blocks the ones behind it.
 
 ## 0.8.2 – 2026-11-12
 zeus-root's runner and reach check (Z2b, zeus-root 0.1.2). Still nothing is installed and nothing runs on a server; Zeus itself is unchanged.

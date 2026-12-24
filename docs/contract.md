@@ -24,7 +24,7 @@ Any file that is not valid JSON, not an object, or larger than 64 KB is refused 
 
 **A request for what is already installed asks nobody.** When the commit is the one Zeus deployed last (`state/`, §4a) and the program's `health.http` address answers with that version, the record is `refused` with the reason `already installed` (`--again` skips this check). In every other case Zeus asks: another commit with the same version, a program that does not answer or answers another version, a repository without a `health.http` address, or a deploy since then that was cut off or failed and could not be put back (`state/<owner>--<name>.unfinished`, §4a). A staged pack (§3b) always asks: its files can differ while its commit stays the same.
 
-**One decision, made under one lock.** Whether a request may ask (allowlist, already waiting, already installed) is decided before the fetch, so a repeat fetches nothing, and once more after it together with writing the record (`~/.local/share/zeus/queue.lock`, never held during a fetch). A request past its expiry is marked `expired` first, so it never stands in the way of a new one. A health answer counts only when it is whole within 5 seconds and comes from that address itself: no redirect is followed.
+**One decision, made under one lock.** Whether a request may ask (allowlist, already waiting, already deploying, already installed) is decided before the fetch, so a repeat fetches nothing, and once more after it together with writing the record (`~/.local/share/zeus/queue.lock`, never held during a fetch). A request past its expiry is marked `expired` first, so it never stands in the way of a new one. Per repository only the newest commit asks: a request for an older commit than one that waits or is being installed is recorded as `superseded` by that one, in whatever order they arrive. A message no record can hold (a date past year 9999, broken text) is refused like any other bad one. A health answer counts only when it is whole within 5 seconds and comes from that address itself: no redirect is followed.
 
 ## 2. The record (`queue/<id>.json`, `queue/.done/<id>.json`)
 `id` = `YYYYMMDD-HHMMSS-<name>-<sha7>` (a `-2`, `-3` suffix when two arrive in one second).
@@ -39,8 +39,17 @@ Any file that is not valid JSON, not an object, or larger than 64 KB is refused 
 ```
 - `action`: `deploy`, or `rollback` for a hand rollback (§4a).
 - `state`: `pending` or `held` (waiting), then `approved` and `deploying` (running), all four in `queue/`; or one of `deployed`, `failed`, `rolled-back`, `expired`, `superseded`, `declined`, `refused` (ended, in `queue/.done/`, never deleted).
-- **A run is alive** while somebody holds `~/.local/share/zeus/lock` (`deploy-run` does, for as long as it lives) or for 2 minutes after the yes or the start of the run. An `approved` or `deploying` record without that belongs to a run that a reboot or a kill ended, or that never started: `zeus status` and the Throne show it in the history as `failed` with the reason, and it no longer counts as a deploy that runs. Reading changes no record.
-- `repeat` (0.8.3, only on a `refused` record that asked nothing because there was nothing to ask): `installed` or `waiting`. Programs go by this field, never by the words of `reason`. A record from before 0.8.3 has none and is an ordinary refusal.
+- **Which state may follow which** is one table (`NEXT` in `zeus/queue.py`); any other change is refused, so what ended stays ended:
+
+  | From | To |
+  |---|---|
+  | `pending`, `held` | `pending`, `held`, `approved`, `declined`, `refused`, `superseded`, `expired` |
+  | `approved` | `deploying` |
+  | `deploying` | `deployed`, `failed`, `rolled-back` |
+
+  Zeus looks at the record as it is on disk and writes the new state under one lock (`queue.lock`). So a decline or a newer request wins over an approval that Janus is still checking, two approvals at once are one yes and one deploy, and the signed line is written only together with `approved`.
+- **A run is alive** while somebody holds `~/.local/share/zeus/lock` (`deploy-run` does, for as long as it lives) or for 2 minutes after the yes or the start of the run. An `approved` or `deploying` record without that belongs to a run that a reboot or a kill ended, or that never started: `zeus status` and the Throne show it in the history as `failed` with the reason, and it no longer counts as a deploy that runs. Reading changes no record; the next `deploy-run`, which then holds the lock, writes `failed` on every `deploying` record it finds.
+- `repeat` (0.8.3, only on a `refused` record that asked nothing because there was nothing to ask): `installed`, `waiting` or `deploying`. Programs go by this field, never by the words of `reason`. A record from before 0.8.3 has none and is an ordinary refusal.
 - `reason` (text) is present on every non-pending state that stopped the request: `refused` (why), `superseded` ("replaced by 4.9.1", plus `superseded_by: {id, version, sha}`), `expired`, `declined` (the reason word).
 - `files` is the number of paths changed `previous..sha` (the commit's own change when `previous` is unknown; `null` when git could not say); `rules_changed` lists those among the repository's `rules`.
 - `approval`: `null` until decided; a decline sets `{ "decision": "declined", "by": {…}, "at": "…", "reason": "<word>" }`; an approval sets `{ "decision": "approved", "by": { "user", "ip", "via", "node" }, "at": "…", "janus": "allowed", "sig": "<the log line's sig>" }`.
@@ -52,7 +61,7 @@ Any file that is not valid JSON, not an object, or larger than 64 KB is refused 
 { "zeus": "0.1.4", "at": "2026-10-21T09:05:00+00:00",
   "line": "1 deploy waiting · argus-ui 4.8.0 live",
   "deployed": { "you/argus-ui": { "sha": "…", "version": "4.8.0", "at": "…", "approval": "…" }, "you/hermes": null },
-  "queue": [ <pending records, newest first, expiry already applied> ],
+  "queue": [ <pending and held records, newest first, expiry already applied> ],
   "deploying": [ <approved and deploying records whose run is alive, §2> ],
   "history": [ <the last ten ended records without `repeat`, newest first> ],
   "repeat_count": 12 }
@@ -60,7 +69,8 @@ Any file that is not valid JSON, not an object, or larger than 64 KB is refused 
 - `deployed` has one key per repository in `repos.json`; `null` until Zeus deployed it (`state/<owner>--<name>.json`, written by #8).
 - `repeat_count` (0.8.3) is how many repeat requests (§2, `repeat`) there are; they are counted apart so that they never push out what happened.
 - `line` is the one sentence for Elaia's Home page.
-- Listing applies expiry: a pending record past `expires` becomes `expired` on the spot (no timer).
+- `queue` is what needs the owner's yes. A `held` record is in it since 0.8.3: Janus could not answer, and only the owner can approve it again or decline it. The Throne's `summary` and `status` count it too.
+- Listing applies expiry: a waiting record past `expires` becomes `expired` on the spot (no timer).
 - The shape only grows: new keys may appear; existing keys keep their meaning.
 
 ## 3a. The decision inbox (0.5.0): `queue/ask-<time>-<project>.json`, `zeus asks --json`, `api/throne/summary`
@@ -153,8 +163,8 @@ It makes a request for the current `main` (or takes the one already waiting for 
 | Command | 0 | 1 | 2 |
 |---|---|---|---|
 | `zeus queue` | every request handled | `repos.json` broken (requests refused, folder still emptied) | — |
-| `zeus request <repo> [--again]` | a pending record was made | refused or nothing fetched (unknown repository, fetch failed, not on main, already waiting, already installed; with `--again`, nothing deployed yet, another request waits or a deploy runs) | usage |
-| `zeus decline <id> --reason <word>` | declined | no such request, not pending, log not writable | bad reason word |
+| `zeus request <repo> [--again]` | a pending record was made | refused or nothing fetched (unknown repository, fetch failed, not on main, older than one that waits or deploys, already waiting, already deploying, already installed; with `--again`, nothing deployed yet, another request waits or a deploy runs) | usage |
+| `zeus decline <id> --reason <word>` | declined | no such request, not waiting (`pending` or `held`), log not writable | bad reason word |
 | `zeus approve <id> --sha <sha> --user <login> --ip <addr>` (Throne) or `zeus approve <id>` (ssh) | approved, logged, deploy started | refused (no identity, `--user` over ssh, not pending, expired, wrong sha, no longer on main, not typed yes, Janus refused), held (Janus failed), or approved but the deploy did not start | usage |
 | `zeus deploy <repo>` (ssh) | requested, approved, deploy started | as `request` and `approve` | usage |
 | `zeus status [--json]` | printed | `repos.json` broken (`deployed` is then empty) | — |

@@ -84,15 +84,16 @@ Hermes's `hermes-github` writes `<repo>-<sha7>.json` into `~/.local/share/zeus/r
 - `verified.on_main` is **Zeus's own check**: `git fetch origin main` into the clone (or a bare mirror before the first deploy), then `git merge-base --is-ancestor <sha> origin/main`. Not on `main` → state `refused`, never shown as approvable. `files` and `rules_changed` come from `git diff --stat previous..sha` in that same fetch.
 - **States:** `pending` → `approved` → `deploying` → `deployed` | `failed` | `rolled-back`; or `expired`, `superseded`, `declined`, `refused`. Waiting and running records are in `queue/`; terminal records move to `queue/.done/` (never deleted; a cleaning job may trim them after six months, preview first). The History section lists everything in `.done/`, so an expired request is still visible, with **Re-check** to ask for a fresh one.
 - **Expiry** is enforced where it matters: at approval time, and lazily when the page lists the queue. No timer.
-- **Superseding:** when `zeus-queue` records a new commit for a repo that already has a `pending` one, the older becomes `superseded` (its card says "replaced by 4.9.1").
+- **Superseding:** when a request for a newer commit of a repo comes in, the one that waits becomes `superseded` (its card says "replaced by 4.9.1"). What counts is the commit, not the order of arrival: an older commit that comes in while a newer one waits or is being installed is the one that is `superseded`.
+- **One table of changes** (`NEXT` in `zeus/queue.py`, `docs/contract.md` §2) says which state may follow which, and every change is checked against the record on disk and written under one lock.
 - `zeus request <repo>` makes a record now for the current `main` without waiting for Hermes's hourly check (the Throne's **Re-check** button runs `hermes-github` and then this).
 - **Already installed (0.8.3):** a request for the commit Zeus deployed last, while the program answers with that version, is `refused` with the reason `already installed`: there is nothing to decide. Zeus needs both facts to be sure. An equal version alone says nothing about the commit (a fix after review often keeps it), and his own record alone says nothing about what runs (a version can be installed by hand), so in any doubt he asks. `zeus request <repo> --again` is the way to install the same commit once more; it makes a request that waits for a yes like any other, but not while another request waits or a deploy of that repository runs: its commit can be the older one. A deploy that was cut off, or failed and could not be put back, leaves a note (`state/<repo>.unfinished`), and while it is there Zeus asks: another commit's files may be installed. What this check cannot see: another commit with the same version, installed by hand. `--again` is the way out there too.
 
 ## 4. Approval
 **From the Throne page (normal path).** The button is held for 3 s (§9), then `POST api/throne/approve { "id": "…", "sha": "…" }` → the plugin runs `zeus approve <id> --sha <sha> --user <Tailscale-User-Login> --ip <X-Forwarded-For>`. Zeus:
-1. loads the record; refuses unless `state = pending`, `now < expires`, `sha` matches, and `verified.on_main` is true **re-checked now** (one more `git fetch`);
+1. loads the record; refuses unless it waits (`pending` or `held`), `now < expires`, `sha` matches, and `verified.on_main` is true **re-checked now** (one more `git fetch`);
 2. runs `janus verify-approval` with `{ "action": "deploy", "repo", "sha", "user", "ip", "when": now }` on stdin — exit 0 allowed · 10 refused (reasons shown on the card) · 2 failed (held, Argus glares);
-3. writes the approval into the record and appends a signed line to `~/.local/share/zeus/log/approvals-YYYY-MM.jsonl`:
+3. looks at the record once more, because it may have been declined or replaced while Janus was asked; then, in one step under the lock, writes the approval into the record and appends a signed line to `~/.local/share/zeus/log/approvals-YYYY-MM.jsonl`:
    ```json
    { "t": "…", "id": "…", "action": "deploy", "repo": "you/argus-ui", "sha": "…", "version": "4.9.0",
      "by": { "user": "<tailnet login>", "node": "{{PHONE}}", "ip": "100.x.y.z", "via": "elaia" },
@@ -311,7 +312,7 @@ Exit codes: 0 done · 1 refused (unknown, not open, already answered, expired, c
 ```json
 { "asks": 2, "deploys": 1, "needs_you": 3, "line": "2 questions for you · 1 deploy waiting" }
 ```
-`asks` = open asks, `deploys` = requests waiting for a yes (`pending`), `needs_you` = both. Home's own `api/throne/status` counts asks too: "Answer 1 question", "Answer 2, review 1", or the deploy wording as before.
+`asks` = open asks, `deploys` = requests waiting for a yes (`pending` or `held`, without the old ones of §9), `needs_you` = both. Home's own `api/throne/status` counts asks too: "Answer 1 question", "Answer 2, review 1", or the deploy wording as before.
 
 ## 15. Staged packs
 **Status: built in 0.6.0** (designed 2026-11-09 from the game session's request of 2026-11-04, merged the same day). Nothing uses it until the owner gives a repository `kind` `staged-pack` in `repos.json`. It changes nothing for the repositories of §2: they keep `kind` `git` (the default) and everything above.
