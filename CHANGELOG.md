@@ -2,7 +2,7 @@
 
 ## 0.9.1 – 2026-12-24
 The owner's commands for root actions (Z2c, zeus-root 0.2.1). Still nothing is installed and nothing runs on a server.
-- **`zeus-root enroll`** registers the phone's keys at the terminal of {{PC}}: a 10-minute window, a pairing code, one key per action, and two typed questions (is this your phone; does it show these five words). Nothing is written before both yeses, and no pipe can answer them.
+- **`zeus-root enroll`** registers the phone's keys at the terminal of {{PC}}: a 10-minute window, a pairing code, one key per action, and two answers: is this your phone (yes), and the five words the phone shows, typed. The terminal never shows the words itself. Nothing is written before both, and no pipe can answer.
 - **`keys`, `revoke`, `rebind`, `pause`, `resume`, `verify-log`.** A revoked key stays in the file, so the log can still be checked. `rebind` moves a phone's keys to its new device id after its Tailscale app was reinstalled. `verify-log` checks the chain, every signature, and that the phone signed the very action of each line (accepted lines now also hold the nonce, `exp` and `params`).
 - **Fixes from the hostile review** (same version, before merge): a gate that was taken over cannot hold root's lock or fill the log during a registration; root asks Tailscale itself which device registers; `revoke` ends every key of a device and says what still works; answers typed before the question do not count, and everything the owner judges is on that terminal; a closed terminal closes the window.
 
