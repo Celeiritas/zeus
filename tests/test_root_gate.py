@@ -42,6 +42,9 @@ class GateCase(unittest.TestCase):
         self.folder = Path(tmp.name) / "gate"
         self.folder.mkdir(mode=0o700)
         self.bt = Phone(self.ctx)
+        self.nonces = {}
+        self.self_test = Phone(self.ctx, action="self-test")
+        self.pc = Phone(self.ctx, action="self-test", node_id="nPC2CNTRL")
         self.close_ports = Phone(self.ctx, action="close-media-lan")
         self.gate = self.server()
 
@@ -67,7 +70,12 @@ class GateCase(unittest.TestCase):
     def approved(self, phone=None, action="restart-bluetooth"):
         """begin and finish as the phone does them; the run id."""
         body = (phone or self.bt).answer(self.begin(action))
-        return self.ok(self.gate.call("finish", body))["run"]
+        run = self.ok(self.gate.call("finish", body))["run"]
+        self.nonces[run] = body["nonce"]
+        return run
+
+    def reach(self, run, **over):
+        return self.gate.call("reach", {"nonce": self.nonces.get(run, run)}, **over)
 
     def runner(self):
         self.assertEqual(runner.start(self.ctx), 0)
@@ -418,7 +426,7 @@ class IdentityTest(GateCase):
     def test_the_owner_check_on_every_call(self):
         guest = {"X_Forwarded_For": "192.0.2.30", "Tailscale_User_Login": "guest@example.com"}
         bodies = {"begin": {"action": "self-test"}, "finish": self.bt.answer(self.begin()), "result": {},
-                  "reach": {"run": "r" + "0" * 20}, "history": {}, "enrol": {}}
+                  "reach": {"nonce": "A" * 43}, "history": {}, "enrol": {}}
         self.assertEqual(set(bodies), set(wire.PATHS))
         for owners in (["owner@example.com"], []):
             config.save_owners(self.ctx, owners)
@@ -469,12 +477,12 @@ class BeginTest(GateCase):
         self.assertEqual([c["id"] for c in self.begin()["allowCredentials"]], [canon.b64u_encode(self.bt.key.id)])
         self.assertEqual([c["id"] for c in self.begin("close-media-lan")["allowCredentials"]],
                          [canon.b64u_encode(self.close_ports.key.id)])
-        self.assertEqual(self.begin("self-test")["allowCredentials"], [])
+        self.refused("key", self.gate.call("begin", {"action": "restart-resolved"}))
 
     def test_a_device_without_keys_gets_none(self):
-        a = self.begin("close-media-lan", X_Forwarded_For=PC_IP)
-        self.assertEqual(a["allowCredentials"], [])
-        self.refused("credential", self.gate.call("finish", self.close_ports.answer(a), X_Forwarded_For=PC_IP))
+        """Never an empty list: to a phone that means "any passkey of this host"."""
+        self.refused("key", self.gate.call("begin", {"action": "close-media-lan"}, X_Forwarded_For=PC_IP))
+        self.assertEqual(self.gate.store.read()["issued"], {})
         self.assertEqual(self.inbox(), [])
 
     def test_unknown_actions(self):
@@ -511,6 +519,7 @@ class BeginTest(GateCase):
             self.begin()
         self.refused("rate", self.gate.call("begin", {"action": "restart-bluetooth"}))
         self.begin("self-test", X_Forwarded_For=PC_IP)                # another device has its own count
+        self.assertEqual(store.device_key(who.Caller("a@example.com", "x", "n1", "")), "n1 a@example.com")
         self.gate.close()
         self.gate = self.server()                                    # and an idle exit forgets nothing
         self.refused("rate", self.gate.call("begin", {"action": "restart-bluetooth"}))
@@ -657,6 +666,21 @@ class FinishTest(GateCase):
             p.unlink()
         self.ok(self.gate.call("finish", body))
 
+    def test_nothing_ran_is_never_said_about_a_run_that_ran(self):
+        """The note was lost (a full disk, a kill), root's answer was not."""
+        body = self.bt.answer(self.begin())
+        with mock.patch.object(store.state, "write_file", side_effect=OSError(28, "full")):
+            run = self.ok(self.gate.call("finish", body))["run"]          # root has it, so the page gets its run
+        self.runner()
+        self.ctx.now.t += 171
+        self.assertEqual(self.ok(self.gate.call("finish", body))["run"], run)
+        self.assertEqual(self.inbox(), [])
+        (self.folder / "state.json").unlink()
+        status, answer = self.gate.call("finish", body)
+        self.assertNotIn("Nothing ran", answer["msg"])
+        for rule in ("files", "nonce", "expired", "run", "failed", "waiting"):
+            self.assertNotIn("Nothing ran", RULES[rule][1])
+
     def test_two_finishes_at_once_make_one_record(self):
         body = self.bt.answer(self.begin())
         got = []
@@ -743,11 +767,56 @@ class ResultTest(GateCase):
     def test_only_for_the_device_and_login_that_approved(self):
         run = self.approved()
         self.runner()
-        for call in ("result", "reach"):
-            self.assertEqual(self.ok(self.gate.call(call, {"run": run}))["state"], "done")
-            self.refused("run", self.gate.call(call, {"run": run}, X_Forwarded_For=PC_IP))
-            for other in ("r" + "0" * 20, "", "../config", "u" + run[1:]):
-                self.refused("run", self.gate.call(call, {"run": other}))
+        for call, body in (("result", {"run": run}), ("reach", {"nonce": self.nonces[run]})):
+            self.assertEqual(self.ok(self.gate.call(call, body))["state"], "done")
+            self.refused("run", self.gate.call(call, body, X_Forwarded_For=PC_IP))
+        for other in ("r" + "0" * 20, "", "../config", "u" + run[1:]):
+            self.refused("run", self.gate.call("result", {"run": other}))
+        for other in (canon.b64u_encode(os.urandom(32)), "", run, "../x"):
+            self.refused("run", self.gate.call("reach", {"nonce": other}))
+
+    def test_a_check_in_needs_the_nonce(self):
+        """The run id is a file name everybody on the server can read; a program that gets past 5a knows no more."""
+        run = self.approved(self.close_ports, "close-media-lan")
+        self.runner()
+        self.refused("body", self.gate.call("reach", {"run": run}))
+        self.refused("run", self.gate.call("reach", {"nonce": run}))
+        self.assertEqual(self.inbox(), [])
+        public = [p for d in (self.ctx.run / "results", self.ctx.log) for p in d.iterdir()]
+        self.assertTrue(public)
+        for p in public:
+            self.assertNotIn(self.nonces[run], p.read_text())
+
+    def test_the_newest_waiting_run_is_found(self):
+        """Two that wait, as after a start that died before it superseded the older one."""
+        first = self.approved(self.close_ports, "close-media-lan")
+        self.ctx.now.t += 5
+        second = self.approved(self.close_ports, "close-media-lan")
+        for run in (first, second):
+            logs.write_result(self.ctx, run, action="close-media-lan", state="waiting")
+        self.assertEqual(self.ok(self.gate.call("result"))["run"], second)
+
+    def test_a_check_in_only_while_root_says_waiting(self):
+        run = self.approved(self.close_ports, "close-media-lan")
+        for state_word in (None, "running", "done", "undone"):
+            if state_word:
+                logs.write_result(self.ctx, run, state=state_word)
+            self.ctx.now.t += 100
+            for p in (self.ctx.run / "inbox").iterdir():
+                p.unlink()
+            self.ok(self.reach(run))
+            self.assertEqual(self.inbox(), [], state_word)
+
+    def test_a_run_is_remembered_a_day(self):
+        run = self.approved()
+        self.runner()
+        t0 = self.ctx.now.t
+        self.ctx.now.t = t0 + 86399
+        self.begin()
+        self.ok(self.gate.call("result", {"run": run}))
+        self.ctx.now.t = t0 + 86400
+        self.begin()
+        self.refused("run", self.gate.call("result", {"run": run}))
 
     def test_before_root_answered(self):
         """Every key is there and null, so the page never has to guess; "Nothing ran" is only root's to say."""
@@ -772,12 +841,12 @@ class ResultTest(GateCase):
         res = self.ok(self.gate.call("result"))                      # any opening of the page finds the waiting run
         self.assertEqual((res["run"], res["state"]), (run, "waiting"))
         self.assertIsNone(self.ok(self.gate.call("result", X_Forwarded_For=PC_IP))["run"])
-        self.refused("run", self.gate.call("reach", {"run": run}, X_Forwarded_For=PC_IP))
+        self.refused("run", self.reach(run, X_Forwarded_For=PC_IP))
         self.assertEqual(self.inbox(), [])
-        self.assertEqual(self.ok(self.gate.call("reach", {"run": run}))["state"], "waiting")
+        self.assertEqual(self.ok(self.reach(run))["state"], "waiting")
         self.assertEqual(runner.parse_record((self.ctx.run / "inbox" / ("reach-" + run)).read_bytes())["type"], "reach")
         self.runner()
-        self.assertEqual(self.ok(self.gate.call("reach", {"run": run}))["state"], "done")
+        self.assertEqual(self.ok(self.reach(run))["state"], "done")
         self.assertEqual(self.inbox(), [])                           # nothing waits any more: nothing written
         self.assertEqual(self.lines()[-1]["reach"], "kept")
 
@@ -788,7 +857,7 @@ class ResultTest(GateCase):
         t0, written = self.ctx.now.t, 0
         for i in range(0, 600, 10):
             self.ctx.now.t = t0 + i
-            self.ok(self.gate.call("reach", {"run": run}))
+            self.ok(self.reach(run))
             for name in self.inbox():
                 (self.ctx.run / "inbox" / name).unlink()             # root found its lock busy each time
                 written += 1
@@ -811,6 +880,13 @@ class ResultTest(GateCase):
 
 
 class HistoryTest(GateCase):
+    def test_refusals_do_not_push_a_run_out_of_sight(self):
+        logs.append_run(self.ctx, {"run": "r" + "1" * 20, "action": "self-test", "outcome": "undone"})
+        for i in range(30):
+            logs.append_run(self.ctx, {"run": None, "outcome": "refused", "class": "garbage", "reason": "malformed"})
+        lines = self.ok(self.gate.call("history"))["lines"]
+        self.assertEqual([x["outcome"] for x in lines], ["undone"] + ["refused"] * 10)
+
     def test_ten_lines_without_ids(self):
         for i in range(12):
             self.ctx.now.t += 200
@@ -1041,7 +1117,7 @@ class QuietTest(GateCase):
         self.gate.call("finish", {"nonce": "x"})
         self.gate.call("begin", {"action": "owner@example.com"}, Tailscale_User_Login="evil@example.com")
         self.runner()
-        self.gate.call("reach", {"run": run})
+        self.reach(run)
         self.runner()
         self.gate.close()
         key = self.close_ports.key

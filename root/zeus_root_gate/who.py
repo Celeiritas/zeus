@@ -22,7 +22,7 @@ from .refusal import Refused
 COMMAND_S = 5                  # one question to tailscaled
 OWN_KEEP_S = 60                # how long the server's own addresses are remembered
 _ESTABLISHED = 1
-_NAME = re.compile(r"[!-~]{1,253}")
+_NAME = re.compile(r"[A-Za-z0-9-]{1,63}")   # one part of a DNS name
 
 
 class Caller(NamedTuple):

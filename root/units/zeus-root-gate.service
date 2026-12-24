@@ -48,6 +48,7 @@ SystemCallFilter=@system-service
 LimitFSIZE=1M
 LimitCORE=0
 MemoryMax=64M
+MemorySwapMax=0
 TasksMax=64
 KillMode=control-group
 TimeoutStopSec=10

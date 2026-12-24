@@ -3,7 +3,9 @@
 # writable mount, so moving a record from the inbox to work/ stays a rename. /etc stays writable for the firewall.
 [Unit]
 Description=Zeus root: take the inbox, run at most one listed script
-# A start that fails waits 10 s itself. A start limit would stop every root action until somebody restarts the path.
+# A start that fails waits 10 s itself, also when a folder is missing (the - in ReadWritePaths= lets it get that far).
+# A start limit would stop every root action until somebody restarts the path. Only a missing program is started again
+# and again without a wait, so an upgrade stops the path first (root/README.md).
 StartLimitIntervalSec=0
 
 [Service]
@@ -14,7 +16,7 @@ PrivateNetwork=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=true
-ReadWritePaths=/var/lib/zeus-root /var/log/zeus-root /run/zeus-root
+ReadWritePaths=-/var/lib/zeus-root -/var/log/zeus-root -/run/zeus-root
 UMask=0022
 KillMode=control-group
 # The sum of what one start may wait for, with three put-backs (tests/test_root_units.py adds it up).

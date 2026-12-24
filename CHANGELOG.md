@@ -7,7 +7,17 @@ The gate and the units of root actions (Z3, zeus-root 0.2.0). Still nothing is i
 - **The wait is on disk before the script starts.** A script that can cut the phone off can cut root off too. A start that dies in the middle is put back by the next start, tick or boot. Deadlines, and the delay for a game, also count on the seconds since this boot, so a clock that is set back never makes a put-back late.
 - **After a restart the phone can still check in:** the boot writes the result of a wait that goes on again.
 - **A runner that fails every time** waits 10 s before it ends, because its path unit has no start limit.
-- **Open, for the owner (design §16.9):** a program of the normal user can look like Tailscale Serve to the gate. It cannot start an action, but it can send a check-in. To be settled before an install.
+- **Open, for the owner (design §16.9):** a program of the normal user can look like Tailscale Serve to the gate. It can start nothing and fake no check-in, but it can read key ids and keep root changes paused. To be settled before an install.
+- **Fixes from the two hostile reviews** (same version, before merge):
+  - **Nothing the gate does holds a put-back up.** Its inbox folders are root's now, and a put-back does not look at them.
+  - **A full disk does not hold one up either.** The undo runs without its log, once, and the page is told at once.
+  - **A clock that is behind after a restart** no longer makes a put-back late.
+  - **Two put-backs of one pair run newest first,** so what is left is the state from before both.
+  - **No script starts when its put-back could not be prepared** (the file or the timer).
+  - **A check-in needs the nonce** of its run, not the public run id.
+  - **"Nothing ran" is never said about a run that ran.** The history keeps runs in sight however many refusals follow.
+  - **A flood pauses for its hour,** not until the next restart, and a root side that fails now buzzes.
+  - **The gate's socket survives** a gate that cannot start.
 - **`scripts/build-root.sh`** builds the two programs as one file each. **`tests/units/run.sh`** runs the units under a real, throwaway systemd (needs root).
 
 ## 0.8.3 – 2026-12-24

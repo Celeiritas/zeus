@@ -20,7 +20,7 @@ UNITS = ROOT / "units"
 RUNNER = "/usr/bin/python3 -I /usr/local/libexec/zeus-root/zeus-root "
 SANDBOX = {"Type": "oneshot", "NoNewPrivileges": "yes", "PrivateNetwork": "yes", "PrivateTmp": "yes",
            "ProtectHome": "yes", "ProtectSystem": "true",
-           "ReadWritePaths": "/var/lib/zeus-root /var/log/zeus-root /run/zeus-root", "UMask": "0022",
+           "ReadWritePaths": "-/var/lib/zeus-root -/var/log/zeus-root -/run/zeus-root", "UMask": "0022",
            "KillMode": "control-group", "TimeoutStartSec": "900"}
 WAITING_PAIRS = 3              # the put-backs one start is given time for (root/README.md: what Z5 must check)
 
@@ -52,7 +52,7 @@ class UnitTest(unittest.TestCase):
 
     def test_the_socket(self):
         u = read("zeus-root-gate.socket")
-        self.assertEqual(u["Socket"], {"ListenStream": "127.0.0.1:{{GATEPORT}}", "Accept": "no",
+        self.assertEqual(u["Socket"], {"ListenStream": "127.0.0.1:{{GATEPORT}}", "Accept": "no", "TriggerLimitIntervalSec": "0",
                                        "IPAddressAllow": "localhost", "IPAddressDeny": "any"})
         self.assertEqual(u["Install"], {"WantedBy": "sockets.target"})
 
@@ -69,7 +69,7 @@ class UnitTest(unittest.TestCase):
             "ProtectKernelModules": "yes", "ProtectKernelLogs": "yes", "ProtectControlGroups": "yes",
             "ProtectClock": "yes", "ProtectHostname": "yes", "RestrictNamespaces": "yes", "RestrictRealtime": "yes",
             "RestrictSUIDSGID": "yes", "LockPersonality": "yes", "SystemCallArchitectures": "native",
-            "SystemCallFilter": "@system-service", "LimitFSIZE": "1M", "LimitCORE": "0", "MemoryMax": "64M",
+            "SystemCallFilter": "@system-service", "LimitFSIZE": "1M", "LimitCORE": "0", "MemoryMax": "64M", "MemorySwapMax": "0",
             "TasksMax": "64", "KillMode": "control-group", "TimeoutStopSec": "10"})
         self.assertEqual({k: u["Unit"][k] for k in ("Requires", "After", "StartLimitIntervalSec")},
                          {"Requires": "zeus-root-gate.socket", "After": "zeus-root-gate.socket", "StartLimitIntervalSec": "0"})
@@ -143,11 +143,11 @@ class UnitTest(unittest.TestCase):
                     gate_gid=7, now=None, tz=None, cmd=None, ask=None)
         got = self.folders()
         names = {0: "root", 7: "zeus-root-gate"}
-        for path, folder, uid, _, mode, _ in config._rules(c):
+        for path, folder, uid, gid, mode, _ in config._rules(c):
             if folder and not str(path).startswith(("/etc", "/x")):
                 self.assertIn(str(path), got)
                 have = got[str(path)]
-                self.assertEqual((have[1], have[2]), (names[uid],) * 2, path)
+                self.assertEqual((have[1], have[2]), (names[uid], names[gid or 0]), path)
                 self.assertEqual(have[0], 0o755 if mode is None else mode, path)
         self.assertEqual(got["/var/lib/zeus-root/nonces"], (0o700, "root", "root"))
         self.assertEqual(got["/var/lib/zeus-root/reach"], (0o700, "root", "root"))
@@ -197,11 +197,11 @@ class ToolsTest(unittest.TestCase):
             for _ in range(2):                                 # and again at the next boot
                 subprocess.run([files, "--create", "--root", tmp, str(UNITS / "zeus-root.tmpfiles.conf")], check=True,
                                capture_output=True)
-            for path, (mode, user, _) in UnitTest.folders(self).items():
+            for path, (mode, user, group) in UnitTest.folders(self).items():
                 st = os.lstat(tmp + path)
                 self.assertTrue(stat.S_ISDIR(st.st_mode), path)
                 self.assertEqual((stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid),
-                                 (mode, *((int(m[1]), int(m[2])) if user != "root" else (0, 0))), path)
+                                 (mode, 0 if user == "root" else int(m[1]), 0 if group == "root" else int(m[2])), path)
 
 
 class BuildTest(unittest.TestCase):
@@ -217,6 +217,9 @@ class BuildTest(unittest.TestCase):
                                     "zeus-root-gate": {"__main__.py", "zeus_root", "zeus_root_gate"}})
             import sys
             from zeus_root import __version__
+            for n in tops:
+                self.assertEqual((Path(tmp) / n).read_bytes().split(b"\n")[0], b"#!/usr/bin/python3 -I")
+                self.assertEqual(stat.S_IMODE(os.stat(Path(tmp) / n).st_mode), 0o755)
             r = subprocess.run([sys.executable, "-I", tmp + "/zeus-root", "version"], capture_output=True, text=True, cwd="/")
             self.assertEqual((r.returncode, r.stdout), (0, __version__ + "\n"))
 

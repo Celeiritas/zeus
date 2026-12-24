@@ -7,6 +7,9 @@ Description=Zeus root gate: the key page's port on this machine
 [Socket]
 ListenStream=127.0.0.1:{{GATEPORT}}
 Accept=no
+# systemd closes a socket for good when its service starts 20 times in 2 s. A gate that cannot start (half an upgrade)
+# would get there with one waiting connection, and any local user can make one.
+TriggerLimitIntervalSec=0
 # The gate's own IP rules do not cover a socket that systemd opened, so they stand here as well.
 IPAddressAllow=localhost
 IPAddressDeny=any

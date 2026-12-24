@@ -16,7 +16,7 @@ from typing import List, NamedTuple, Optional
 from . import logs
 
 TAKE_LIMIT = 50                 # entries taken per start; more waiting is a flood (the runner pauses)
-FLOOD_QUARANTINE = 200          # more than this in quarantine is a flood too
+FLOOD_QUARANTINE = 200          # more than this in quarantine within an hour is a flood too
 ENTRY_LIMIT = 16384             # bytes; 16385 are read so a bigger file shows
 REASONS = {"malformed": "garbage", "leftover": "other"}   # quarantine reasons besides file-rules, and their class
 _OPEN = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -177,7 +177,14 @@ def count(folder):
 
 
 def quarantine_count(ctx):
-    return count(ctx.run / "quarantine")
+    """How many entries came into quarantine within the last hour (a rename sets an entry's ctime, which nobody can
+    choose; a time later than now counts). Not all of them: nothing empties the folder before the next restart, so 200
+    old ones would pause everything again at every start, whatever the owner resumed (Z3 review)."""
+    since, n = time.time() - 3600, 0
+    with os.scandir(ctx.run / "quarantine") as it:
+        for e in it:
+            n += e.stat(follow_symlinks=False).st_ctime >= since
+    return n
 
 
 def leftovers(ctx):

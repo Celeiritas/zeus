@@ -287,7 +287,7 @@ def save_labels(ctx, keys, actions):
 
 def _rules(ctx):
     """(path, folder?, owner uid, group gid or None, exact mode or None = 'no write for group or others', required)."""
-    root, gate, gid = ctx.root_uid, ctx.gate_uid, ctx.gate_gid
+    root, gid = ctx.root_uid, ctx.gate_gid
     return [(ctx.etc, True, root, None, None, True),
             (ctx.etc / "config.json", False, root, None, 0o644, True),
             (ctx.etc / "actions.json", False, root, None, 0o644, True),
@@ -295,8 +295,8 @@ def _rules(ctx):
             (ctx.etc / "owners.json", False, root, gid, 0o640, True),
             (ctx.etc / "labels.json", False, root, None, 0o644, False),
             (ctx.run, True, root, None, None, True),
-            (ctx.run / "inbox", True, gate, None, 0o700, True),
-            (ctx.run / "enrol", True, gate, None, 0o700, True),
+            (ctx.run / "inbox", True, root, gid, 0o770, True),
+            (ctx.run / "enrol", True, root, gid, 0o770, True),
             (ctx.run / "work", True, root, None, 0o700, True),
             (ctx.run / "quarantine", True, root, None, 0o700, True),
             (ctx.run / "results", True, root, None, 0o755, True),
@@ -328,11 +328,15 @@ def _check(path, folder, uid, gid, mode, required):
     return [str(path) + ": " + "; ".join(problems)] if problems else []
 
 
-def file_problems(ctx):
+def file_problems(ctx, gate_folders=True):
     """One line per path that breaks the rules of design §16.3 (owner, group, mode, no links; every script in
-    actions/ a regular root-owned file nobody else can write). [] means every rule holds. Linux only."""
+    actions/ a regular root-owned file nobody else can write). [] means every rule holds. Linux only.
+    gate_folders=False leaves out the inbox and enrol/, the two folders the gate can reach: a put-back uses neither, so
+    nothing that happens to them may hold one up (Z3 review)."""
     problems = []
     for rule in _rules(ctx):
+        if not gate_folders and rule[0] in (ctx.run / "inbox", ctx.run / "enrol"):
+            continue
         problems += _check(*rule)
     try:
         with os.scandir(ctx.libexec / "actions") as it:

@@ -165,7 +165,7 @@ def good_tree(ctx):
     config.save_keys(ctx, {})
     config.save_owners(ctx, [])
     modes = {ctx.etc: 0o755, ctx.etc / "config.json": 0o644, ctx.etc / "actions.json": 0o644, ctx.run: 0o755,
-             ctx.run / "inbox": 0o700, ctx.run / "enrol": 0o700, ctx.run / "work": 0o700,
+             ctx.run / "inbox": 0o770, ctx.run / "enrol": 0o770, ctx.run / "work": 0o700,
              ctx.run / "quarantine": 0o700, ctx.run / "results": 0o755, ctx.lib: 0o700, ctx.log: 0o755,
              ctx.libexec: 0o755, ctx.libexec / "actions": 0o755}
     for p in (ctx.libexec / "actions").iterdir():

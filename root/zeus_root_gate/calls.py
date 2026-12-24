@@ -34,7 +34,7 @@ _WINDOW = {"sitting": _STR, "until": int, "actions": list}
 _WINDOW_ACTION = {"action": _STR, "userId": _STR}
 # call -> the exact key sets it takes (5e)
 SHAPES = {"begin": ({"action": _STR}, {"action": _STR, "params": dict}), "finish": (_FINISH,),
-          "result": ({}, {"run": _STR}), "reach": ({"run": _STR},), "history": ({},), "enrol": ({}, _ENROL)}
+          "result": ({}, {"run": _STR}), "reach": ({"nonce": _STR},), "history": ({},), "enrol": ({}, _ENROL)}
 
 
 def parse(call, data):
@@ -91,8 +91,6 @@ class Calls:
             if set(params) != {"key"}:
                 raise Refused("body")
             offered = [k for k in mine if k["ref"] == params["key"]]
-            if not offered:
-                raise Refused("key")
         else:
             if params:
                 raise Refused("body")
@@ -102,6 +100,8 @@ class Calls:
             if entry.game_check and games.running(ctx, self.cfg.games) is not None:
                 raise Refused("game")
             offered = [k for k in mine if k["action"] == name]
+        if not offered:                # an empty list would tell the phone: any passkey of this host will do
+            raise Refused("key")
         nonce = canon.b64u_encode(os.urandom(32))
         with self.memory.change() as doc:
             now = ctx.now()
@@ -120,23 +120,33 @@ class Calls:
     # --- finish -----------------------------------------------------------------------------------------------------
     def finish(self, caller, body):
         """One record for a nonce this gate issued to this login and device. The record is handed over first and noted
-        second: a kill in between makes a resend hand it over again at worst, and root answers a nonce only once."""
+        second: a kill in between makes a resend hand it over again at worst, and root answers a nonce only once. When it
+        cannot be noted (a full disk), the page still gets its run: root has the record."""
         nonce, handle = body["nonce"], body["userHandle"]
         _b64u(body["credentialId"], body["clientDataJSON"], body["authenticatorData"], body["signature"],
               *([] if handle is None else [handle]))
-        ref = canon.key_ref(canon.b64u_decode(body["credentialId"]))
+        ref, run = canon.key_ref(canon.b64u_decode(body["credentialId"])), None
+        try:
+            return self._finish(caller, body, nonce, ref)
+        except OSError:
+            run = canon.run_id(nonce) if canon.valid_nonce(nonce) else None
+            if run is None or not os.path.lexists(self.ctx.run / "inbox" / ("run-" + run)) and self._result(run) is None:
+                raise
+        return {"run": run}
+
+    def _finish(self, caller, body, nonce, ref):
         with self.memory.change() as doc:
             x = doc["issued"].get(nonce)
             if x is None or (x["login"], x["node_id"]) != (caller.login, caller.node_id):
                 raise Refused("nonce")
             if x["run"] is not None:
                 return {"run": x["run"]}
-            if not self.ctx.now() < x["exp"]:
-                raise Refused("expired")
-            if ref not in x["offered"]:
-                raise Refused("credential")
             run = canon.run_id(nonce)
-            if self._result(run) is None:
+            if self._result(run) is None:              # else root has it, and only the note was lost
+                if not self.ctx.now() < x["exp"]:
+                    raise Refused("expired")
+                if ref not in x["offered"]:
+                    raise Refused("credential")
                 record = {"type": "check-key" if x["action"] == canon.CHECK_KEY else "run", "action": x["action"],
                           "params": x["params"], "list": x["list"], "nonce": nonce, "exp": x["exp"],
                           "seen": caller.seen()}
@@ -193,9 +203,14 @@ class Calls:
         return self._answer(None)
 
     def reach(self, caller, body):
-        """A check-in, only while root's result says the run waits for one. The page asks again and again; one record
-        in 30 s is enough, because root answers a record it could not take within that time."""
-        run = body["run"]
+        """A check-in, only while root's result says the run waits for one. It takes the nonce, which only the page that
+        started the try, this gate and root know; the run id is a file name anybody on the server can read. The page
+        asks again and again; one record in 30 s is enough, because root answers a record it could not take within
+        that time."""
+        try:
+            run = canon.run_id(body["nonce"])
+        except canon.Malformed:
+            raise Refused("run") from None
         with self.memory.change() as doc:
             x = self._mine(doc, caller, run)
             res, now = self._result(run), self.ctx.now()
@@ -208,7 +223,8 @@ class Calls:
 
     # --- history ----------------------------------------------------------------------------------------------------
     def history(self, caller, body):
-        """The last 10 lines of root's run log: when, what, how it ended, which key by its label. No ids."""
+        """The last 10 runs of root's log and the last 10 refusals, in the log's order: when, what, how it ended, which
+        key by its label. No ids. Refusals are counted apart, so that they cannot push a run out of sight."""
         try:
             titles = {a.id: a.title for a in config.load_actions(self.ctx)[0].values()}
         except (config.ListInvalid, OSError):
@@ -217,23 +233,22 @@ class Calls:
         try:
             for path in sorted((p for p in self.ctx.log.iterdir() if logs.RUN_FILE_RE.fullmatch(p.name)),
                                key=lambda p: p.name, reverse=True):
-                lines = _last_lines(path, HISTORY_LINES - len(lines)) + lines
-                if len(lines) >= HISTORY_LINES:
+                lines = _last_lines(path) + lines
+                if sum(1 for x in lines if x.get("outcome") != "refused") >= HISTORY_LINES:
                     break
         except OSError:
             raise Refused("files") from None
-        out = []
-        for raw in lines:
-            try:
-                x = canon.strict_loads(raw)
-            except canon.Malformed:
-                x = {}
-            x = x if isinstance(x, dict) else {}
+        out, left = [], {True: HISTORY_LINES, False: HISTORY_LINES}
+        for x in reversed(lines):
+            refused = x.get("outcome") == "refused"
+            if not left[refused]:
+                continue
+            left[refused] -= 1
             key = x.get("key") if isinstance(x.get("key"), dict) else {}
             row = {k: x.get(k) for k in ("t", "run", "action", "outcome", "reason", "reach")}
             row = {k: v if isinstance(v, str) else None for k, v in dict(row, label=key.get("label")).items()}
             out.append(dict(row, title=titles.get(row["action"])))
-        return {"lines": out}
+        return {"lines": out[::-1]}
 
     # --- enrol ------------------------------------------------------------------------------------------------------
     def window(self):
@@ -294,10 +309,8 @@ class Calls:
         return {"sent": True}
 
 
-def _last_lines(path, n):
-    """The last n whole lines of a log, read from its end."""
-    if n <= 0:
-        return []
+def _last_lines(path):
+    """The whole lines in the last HISTORY_READ bytes of a log, as objects; {} for one that is none."""
     with open(path, "rb") as f:
         size = f.seek(0, os.SEEK_END)
         start = max(0, size - HISTORY_READ)
@@ -306,4 +319,11 @@ def _last_lines(path, n):
     parts = data.split(b"\n")
     if start:
         parts = parts[1:]                          # the first one may have lost its beginning
-    return [p for p in parts if p][-n:]
+    out = []
+    for raw in filter(None, parts):
+        try:
+            x = canon.strict_loads(raw)
+        except canon.Malformed:
+            x = {}
+        out.append(x if isinstance(x, dict) else {})
+    return out

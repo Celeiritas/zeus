@@ -138,7 +138,11 @@ def approve(phones, action):
     assert status == 200, began
     status, done = call("finish", phones[action].answer(began))
     assert status == 200, done
+    NONCES[done["run"]] = began["nonce"]
     return done["run"]
+
+
+NONCES = {}
 
 
 def state_of(run):
@@ -174,8 +178,8 @@ def folders(c):
     import pwd
     gate = pwd.getpwnam("zeus-root-gate").pw_uid
     c.that("and is a system account", 0 < gate < 1000, gate)
-    for path, uid, mode in (("/run/zeus-root", 0, 0o755), ("/run/zeus-root/inbox", gate, 0o700),
-                            ("/run/zeus-root/enrol", gate, 0o700), ("/run/zeus-root/work", 0, 0o700),
+    for path, uid, mode in (("/run/zeus-root", 0, 0o755), ("/run/zeus-root/inbox", 0, 0o770),
+                            ("/run/zeus-root/enrol", 0, 0o770), ("/run/zeus-root/work", 0, 0o700),
                             ("/run/zeus-root/quarantine", 0, 0o700), ("/run/zeus-root/results", 0, 0o755),
                             ("/var/lib/zeus-root", 0, 0o700), ("/var/lib/zeus-root/nonces", 0, 0o700),
                             ("/var/lib/zeus-root/reach", 0, 0o700), ("/var/log/zeus-root", 0, 0o755)):
@@ -267,6 +271,7 @@ def probe():
         with open("/var/lib/zeus-root-gate/big", "wb") as f:
             f.write(b"x" * (1 << 20) + b"y")
     denied("write a file over 1 MB", big)
+    denied("change the mode of its inbox", lambda: os.chmod("/run/zeus-root/inbox", 0o755))
     Path("/var/lib/zeus-root-gate/big").unlink(missing_ok=True)
     got["sees every process and connection"] = Path("/proc/1/cmdline").exists() and "0349" in Path("/proc/net/tcp").read_text()
     got["can ask tailscale"] = sh("/usr/bin/tailscale", "ip").stdout == "192.0.2.1\n"
@@ -302,8 +307,8 @@ def waits(c, phones):
     c.that("its timer runs", timer_of(run) == "active")
     c.that("the script could change /etc", Path("/etc/ports").read_text() == "closed\n")
     c.that("the phone finds it", call("result", {})[1]["run"] == run)
-    c.that("another device does not", call("reach", {"run": run}, ip=OTHER)[0] == 404)
-    call("reach", {"run": run})
+    c.that("another device does not", call("reach", {"nonce": NONCES[run]}, ip=OTHER)[0] == 404)
+    call("reach", {"nonce": NONCES[run]})
     until(lambda: state_of(run) == "done")
     c.that("a check-in keeps it", state_of(run) == "done" and Path("/etc/ports").read_text() == "closed\n")
     c.that("and stops the timer", until(lambda: timer_of(run) == "inactive"))
@@ -372,6 +377,37 @@ def failing(c):
     c.that("and works again once it can", watch() == "active")
 
 
+def broken(c):
+    """an install that is half there"""
+    os.rename(GATE_DIR, GATE_DIR + ".away")
+    for _ in range(3):
+        try:
+            with socket.create_connection(("127.0.0.1", PORT), timeout=1) as s:
+                s.recv(1)
+        except OSError:
+            pass
+    time.sleep(2)
+    os.rename(GATE_DIR + ".away", GATE_DIR)
+    c.that("the gate's socket outlives a missing gate", until(lambda: tried("history")))
+    os.rename("/var/log/zeus-root", "/var/log/away")
+    before = int(show("zeus-root-run.service", "ExecMainPID")["ExecMainPID"])
+    Path("/run/zeus-root/inbox/y").write_text("x")
+    time.sleep(4)
+    after = int(show("zeus-root-run.service", "ExecMainPID")["ExecMainPID"])
+    c.that("a missing log folder makes the runner wait, not spin", watch() == "active" and
+           show("zeus-root-run.service", "ActiveState")["ActiveState"] == "activating", (before, after))
+    os.rename("/var/log/away", "/var/log/zeus-root")
+    c.that("and it works again after", until(lambda: not os.listdir("/run/zeus-root/work")
+                                            and not os.listdir("/run/zeus-root/inbox"), 15))
+
+
+def tried(name):
+    try:
+        return call(name, {})[0] == 200
+    except OSError:
+        return False
+
+
 def boot(c):
     """the boot service on an installed system"""
     r = sh("systemctl", "restart", "zeus-root-boot.service")
@@ -401,6 +437,7 @@ def run():
         if "--idle" in Path("/etc/checks-args").read_text():
             c.section(idle)
         c.section(failing)
+        c.section(broken)
         c.section(hostile, phones)
         c.that("no unit of ours failed for good", watch() == "active" and
                show("zeus-root-gate.socket", "ActiveState")["ActiveState"] == "active")

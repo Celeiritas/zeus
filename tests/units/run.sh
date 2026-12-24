@@ -1,7 +1,7 @@
 #!/bin/bash
 # tests/units/run.sh - run root/units/ for real: a throwaway systemd in its own namespaces (processes, mounts, network,
 # cgroups) on a copy-on-write /usr, with the gate, the runner, the timers and a pretend Tailscale. Needs Linux, root,
-# systemd, and /usr/bin/python3 with cryptography; about a minute. Nothing outside a temporary folder changes.
+# systemd, and /usr/bin/python3 with cryptography; about half a minute. Nothing outside a temporary folder changes.
 #   sudo bash tests/units/run.sh            every check (tests/units/checks.py), exit 1 when one fails
 #   sudo bash tests/units/run.sh --idle     and wait for the gate's idle exit (two minutes more)
 # tests/run.sh does not run it, because it needs root. What it cannot show is in root/README.md.
