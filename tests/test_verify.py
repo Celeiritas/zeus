@@ -57,6 +57,19 @@ class VerifyTest(unittest.TestCase):
         self.assertIn("approvals-2026-10.jsonl:1: ok (deploy 2026-req-0 0000000)", r.stdout)
         self.assertTrue(r.stdout.rstrip().endswith("zeus verify-log: 3 lines in 2 files, 3 ok, 0 bad"), r.stdout)
 
+    def test_a_decline_without_its_line_is_bad(self):
+        """The record is written first; a kill before the line must not go unnoticed. Older records name no line."""
+        self.store.make_folders()
+        line = log.append(self.store, {"t": queue.stamp(NOV), "id": "a", "action": "decline"}, when=NOV)
+        for rid, sig in (("a", line["sig"]), ("b", "0" * 64), ("old", None)):
+            approval = dict({"decision": "declined"}, **({"sig": sig} if sig else {}))
+            self.store.write({"id": rid, "state": "declined", "approval": approval})
+        r = self.run_cli()
+        self.assertEqual(r.returncode, 10, r.stdout)
+        self.assertIn("b.json:1: bad (declined, but its signed line is not in the log)", r.stdout)
+        self.assertTrue(r.stdout.rstrip().endswith("4 ok, 1 bad"), r.stdout)
+        self.assertEqual(self.run_cli(str(self.data / "log")).returncode, 0, "a path checks only what is there")
+
     def test_a_line_with_one_changed_byte_fails_and_is_named(self):
         lines = self.oct.read_text().splitlines()
         lines[1] = lines[1].replace('"4.9.1"', '"4.9.9"')

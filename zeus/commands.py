@@ -102,16 +102,21 @@ def decline(store, rid, reason, user=None, ip=None, now=None, out=None):
             out("zeus decline: %s is %s, not pending; only a waiting request can be declined." % (rid, rec["state"]))
             return 1
         try:
-            entry = log.append(store, {"t": queue.stamp(now), "id": rid, "action": "decline", "repo": rec["repo"],
-                                       "sha": rec["sha"], "version": rec["version"], "by": by, "reason": reason,
-                                       "janus": "not asked", "zeus": version()}, when=now)
+            entry = log.sign({"t": queue.stamp(now), "id": rid, "action": "decline", "repo": rec["repo"],
+                              "sha": rec["sha"], "version": rec["version"], "by": by, "reason": reason,
+                              "janus": "not asked", "zeus": version()})
         except log.LogError as e:
             out("zeus decline: " + str(e))
             return 1
         rec["state"] = "declined"
         rec["reason"] = reason
-        rec["approval"] = {"decision": "declined", "by": by, "at": entry["t"], "reason": reason}
-        store.advance(rec)
+        rec["approval"] = {"decision": "declined", "by": by, "at": entry["t"], "reason": reason, "sig": entry["sig"]}
+        store.advance(rec)                      # first the record, as in approve.write_yes(): a kill must never leave a
+        try:                                    # signed no that is still installed; verify-log names a missing line
+            log.add(store, entry, when=now)
+        except OSError as e:
+            out("zeus decline: %s is declined, but the signed line could not be written (%s)." % (rid, e))
+            return 1
     out(queue.line(rec))
     return 0
 
