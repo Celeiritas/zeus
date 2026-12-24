@@ -9,6 +9,15 @@ Zeus asks only for real decisions. The hold, "one yes for one exact commit" and 
 - **Repeat requests** (already installed, already waiting) are folded at the end of History and no longer count as failed.
 - **A running deploy says which version would come back** if it fails after the install, or that there is none.
 - **Check main again** answers "Nothing new: argus-ui 4.36.0 is already installed." when there is nothing to do, and an expired request no longer stands in its way.
+- **Fixes from the outside review** (same version, before merge):
+  - **One decision under one lock.** Whether a request may ask is decided in one place (`refusal()` in `zeus/queue.py`), before the fetch and once more with the write. An expired request never swallows the new one for the same commit, a request that arrives while `--again` fetches is never replaced by the older commit, and two requests for one commit in the same second make one card.
+  - **`--again` waits for a running deploy** of that repository, instead of making a card that would put the older commit back.
+  - **A failed "Install again" puts the version before it back** (`state.previous`), and the card says so before the hold. It used to put nothing back and say that there was nothing.
+  - **A running deploy shows on the Throne and in `zeus status`.** Both looked for it in the wrong folder. While it runs there is no Roll back and no Install again. A deploy that a reboot cut off, or that never started, shows as failed in the history instead.
+  - **"Already installed" is never said in doubt:** a deploy that was cut off, or failed and could not be put back, leaves a note in `state/`, and until a deploy ends well Zeus asks.
+  - **A health check has 5 seconds in all** and follows no redirect. One slow program could hold up every request.
+  - **Repeat requests are counted apart** and no longer push real history off the page or out of `zeus status`. They carry a field, `repeat`; nothing goes by the words of the reason any more.
+  - **A broken state file** no longer stops `zeus request` or a deploy: its shape is checked in one place, and what is broken counts as not there.
 
 ## 0.8.2 – 2026-11-12
 zeus-root's runner and reach check (Z2b, zeus-root 0.1.2). Still nothing is installed and nothing runs on a server; Zeus itself is unchanged.

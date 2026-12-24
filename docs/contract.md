@@ -20,9 +20,11 @@ What crosses Zeus's borders: the message Hermes drops, the record Zeus keeps, th
 
 Any file that is not valid JSON, not an object, or larger than 64 KB is refused too. **Every file leaves `requests/`**, whatever happens; a refusal is a record in `queue/.done/` with the reason.
 
-`zeus request <repo>` makes the same message itself for the current `main`: `subject` from the commit, `version` from its `VERSION` file, `changelog` from the first section of its `CHANGELOG.md` (10 lines at most), `checks` = `none`, `previous` = what `state/` says is deployed. With `--again` it does the same for the commit Zeus deployed last, whatever `main` is by now, so that one can be installed once more; the request still waits for a yes like any other. That commit can be older than one that waits already, so while a request for another commit of the repository waits, `--again` makes no record and names the one that waits.
+`zeus request <repo>` makes the same message itself for the current `main`: `subject` from the commit, `version` from its `VERSION` file, `changelog` from the first section of its `CHANGELOG.md` (10 lines at most), `checks` = `none`, `previous` = what `state/` says is deployed. With `--again` it does the same for the commit Zeus deployed last, whatever `main` is by now, so that one can be installed once more; the request still waits for a yes like any other. That commit can be older than one that waits or is being installed, so while a request for another commit of the repository waits, or a deploy of the repository runs, `--again` makes no record and names it.
 
-**A request for what is already installed asks nobody.** When the commit is the one Zeus deployed last (`state/`, §4a) and the program's `health.http` address answers with that version, the record is `refused` with the reason `already installed` (`--again` skips this check). In every other case Zeus asks: another commit with the same version, a program that does not answer or answers another version, or a repository without a `health.http` address.
+**A request for what is already installed asks nobody.** When the commit is the one Zeus deployed last (`state/`, §4a) and the program's `health.http` address answers with that version, the record is `refused` with the reason `already installed` (`--again` skips this check). In every other case Zeus asks: another commit with the same version, a program that does not answer or answers another version, a repository without a `health.http` address, or a deploy since then that was cut off or failed and could not be put back (`state/<owner>--<name>.unfinished`, §4a). A staged pack (§3b) always asks: its files can differ while its commit stays the same.
+
+**One decision, made under one lock.** Whether a request may ask (allowlist, already waiting, already installed) is decided before the fetch, so a repeat fetches nothing, and once more after it together with writing the record (`~/.local/share/zeus/queue.lock`, never held during a fetch). A request past its expiry is marked `expired` first, so it never stands in the way of a new one. A health answer counts only when it is whole within 5 seconds and comes from that address itself: no redirect is followed.
 
 ## 2. The record (`queue/<id>.json`, `queue/.done/<id>.json`)
 `id` = `YYYYMMDD-HHMMSS-<name>-<sha7>` (a `-2`, `-3` suffix when two arrive in one second).
@@ -36,7 +38,9 @@ Any file that is not valid JSON, not an object, or larger than 64 KB is refused 
   "approval": null, "deploy": null }
 ```
 - `action`: `deploy`, or `rollback` for a hand rollback (§4a).
-- `state`: `pending` or `held` (in `queue/`), then one of `approved`, `deploying`, `deployed`, `failed`, `rolled-back`, `expired`, `superseded`, `declined`, `refused` (in `queue/.done/`, never deleted).
+- `state`: `pending` or `held` (waiting), then `approved` and `deploying` (running), all four in `queue/`; or one of `deployed`, `failed`, `rolled-back`, `expired`, `superseded`, `declined`, `refused` (ended, in `queue/.done/`, never deleted).
+- **A run is alive** while somebody holds `~/.local/share/zeus/lock` (`deploy-run` does, for as long as it lives) or for 2 minutes after the yes or the start of the run. An `approved` or `deploying` record without that belongs to a run that a reboot or a kill ended, or that never started: `zeus status` and the Throne show it in the history as `failed` with the reason, and it no longer counts as a deploy that runs. Reading changes no record.
+- `repeat` (0.8.3, only on a `refused` record that asked nothing because there was nothing to ask): `installed` or `waiting`. Programs go by this field, never by the words of `reason`. A record from before 0.8.3 has none and is an ordinary refusal.
 - `reason` (text) is present on every non-pending state that stopped the request: `refused` (why), `superseded` ("replaced by 4.9.1", plus `superseded_by: {id, version, sha}`), `expired`, `declined` (the reason word).
 - `files` is the number of paths changed `previous..sha` (the commit's own change when `previous` is unknown; `null` when git could not say); `rules_changed` lists those among the repository's `rules`.
 - `approval`: `null` until decided; a decline sets `{ "decision": "declined", "by": {…}, "at": "…", "reason": "<word>" }`; an approval sets `{ "decision": "approved", "by": { "user", "ip", "via", "node" }, "at": "…", "janus": "allowed", "sig": "<the log line's sig>" }`.
@@ -49,10 +53,12 @@ Any file that is not valid JSON, not an object, or larger than 64 KB is refused 
   "line": "1 deploy waiting · argus-ui 4.8.0 live",
   "deployed": { "you/argus-ui": { "sha": "…", "version": "4.8.0", "at": "…", "approval": "…" }, "you/hermes": null },
   "queue": [ <pending records, newest first, expiry already applied> ],
-  "deploying": [ <records in state approved or deploying> ],
-  "history": [ <the last ten terminal records, newest first> ] }
+  "deploying": [ <approved and deploying records whose run is alive, §2> ],
+  "history": [ <the last ten ended records without `repeat`, newest first> ],
+  "repeat_count": 12 }
 ```
 - `deployed` has one key per repository in `repos.json`; `null` until Zeus deployed it (`state/<owner>--<name>.json`, written by #8).
+- `repeat_count` (0.8.3) is how many repeat requests (§2, `repeat`) there are; they are counted apart so that they never push out what happened.
 - `line` is the one sentence for Elaia's Home page.
 - Listing applies expiry: a pending record past `expires` becomes `expired` on the spot (no timer).
 - The shape only grows: new keys may appear; existing keys keep their meaning.
@@ -79,6 +85,7 @@ Zeus's own record (§4a) says what *he* deployed last. A version installed some 
 - **Each record in `waiting`** gains `"stale": true | false`: true when its version is older than `running` of its repository (both plain ASCII numbers). An equal version is not stale: it says nothing about which commit runs. A stale request needs nobody: it is left out of `summary.deploys`, `summary.needs_you` and `status.needs`/`count`/`action`, the page offers no Deploy for it, and it expires by itself. Zeus himself does not know the word: `zeus approve` would still accept it until it expires (§6, unchanged).
 - **`line`** names what runs when it is known (`argus-ui 4.36.0 running`) and otherwise Zeus's last deploy (`argus-ui 4.33.0 deployed`; before 0.7.0 both read `… live`). Stale requests read `1 old request, expires Fri` (`2 old requests, expire by Fri`). With no question and no deploy waiting it starts with `Nothing needs your yes` (0.8.3).
 - **`GET api/throne/summary`** gains `"stale": <waiting requests that are stale>`.
+- **`GET api/throne`** (0.8.3) gains `"repeats"`: the newest 60 repeat requests (§2, `repeat`), apart from the newest 60 rows of `history`. `deploying` follows the rule for a run that is alive (§2).
 
 ## 4a. What is live: `state/<owner>--<name>.json`
 Written by `zeus deploy-run` after a deploy passes its health check:
@@ -88,13 +95,15 @@ Written by `zeus deploy-run` after a deploy passes its health check:
   "previous": { <the entry deployed before it, or null> },
   "history": [ <earlier entries, newest first, 10 at most> ] }
 ```
-`previous` is what a hand rollback puts back.
+`previous` is what a hand rollback puts back. An entry without a commit, or with a version that is not text, counts as none.
+
+`state/<owner>--<name>.unfinished` (0.8.3) exists while what is installed is in doubt. `deploy-run` makes it before anything runs, and removes it when the deploy (or rollback) passed its health check, when what it replaced was put back, or when it failed before the install; in that last case only if it made the file itself, because the doubt an earlier run left still stands. Only its absence means anything; what is in it (the request's id) is for people. If it cannot be made, nothing is run.
 
 **When a deploy-run fails** (docs/design.md §6):
 | Where | What Zeus does | Request ends |
 |---|---|---|
 | before the script printed `ZEUS_STAGE=install` (fetch, checkout, build) | nothing else; nothing was changed | `failed`, alert "… failed before the install; nothing was changed" |
-| after it, a timeout, or health never passing | puts back what was live before this run (`state.deployed`): its commit, its own script, its health, once | `rolled-back` (alert "… failed and 4.9.0 was put back"), or `failed` with the alert "argus-ui 4.9.1 failed and 4.9.0 could not be restored" (or "… there is no earlier approved commit to put back") |
+| after it, a timeout, or health never passing | puts back what was live before this run (`state.deployed`): its commit, its own script, its health, once. When the run installed that very commit once more, `state.previous` instead, which then becomes `deployed` as after a hand rollback | `rolled-back` (alert "… failed and 4.9.0 was put back"), or `failed` with the alert "argus-ui 4.9.1 failed and 4.9.0 could not be restored" (or "… there is no earlier approved commit to put back") |
 Zeus never retries on his own. The run log says each step in a sentence (`zeus: … failed after the install had begun: …`, `putting back 4.9.0 (3fa9c1b), the commit that was live before this run, because …`). The record keeps `deploy.install_stage` and, after a restore, `deploy.restored: {sha, version}`.
 
 **A hand rollback** (`zeus rollback <repo>`, from the Throne with `--user --ip --sha`, or over ssh with a typed yes): a record with `"action": "rollback"`, `sha` = `state.previous`, `from` = what runs now, expiring after 10 minutes. Janus verifies with `action: rollback`; a signed `rollback` line goes into the approvals log; the same `deploy-run` does the work, refusing if `previous` changed in between. On success `previous` becomes `deployed` and the stack moves one step: rolling back again goes one step further. Every deploy-run also appends one signed line to `log/deploys-YYYY-MM.jsonl`: `{ "t", "id", "repo", "sha", "version", "outcome", "reason", "install_stage", "zeus", "sig" }`. The run itself is in `log/deploy-<id>.log`: Zeus's steps as `zeus: <time> …` lines, then the script's output. What a repository's script must honour is in `docs/deploy-script.md`.
@@ -122,7 +131,7 @@ The format every agent uses for Argus (argus-ui #8, as Hermes): `{ "job": "zeus-
 | Janus could not verify an approval (the request is `held`) or a rollback | alert | `argus-ui 4.9.1: Janus could not verify the approval (tailscale whois failed); the request is held` |
 | approved, but `systemd-run` would not start the deploy | alert | `argus-ui 4.9.1 was approved but the deploy could not be started: …` |
 | a deploy failed after the install and the previous could not be restored | alert | `argus-ui 4.9.1 failed and 4.9.0 could not be restored` |
-| … and there was nothing to restore (the first deploy) | alert | `argus-ui 4.9.1 failed and there is no earlier approved commit to put back` |
+| … and there was nothing to restore (the first deploy, or the only version once more) | alert | `argus-ui 4.9.1 failed and there is no earlier approved commit to put back` |
 | a deploy failed and the previous was put back | warn | `argus-ui 4.9.1 failed and 4.9.0 was put back: …` |
 | a deploy failed before the install (nothing changed) | warn | `argus-ui 4.9.1 failed before the install; nothing was changed: …` |
 The file is removed by the next successful deploy and by `zeus seen` (the Throne's `seen` POST).
@@ -144,7 +153,7 @@ It makes a request for the current `main` (or takes the one already waiting for 
 | Command | 0 | 1 | 2 |
 |---|---|---|---|
 | `zeus queue` | every request handled | `repos.json` broken (requests refused, folder still emptied) | — |
-| `zeus request <repo> [--again]` | a pending record was made | refused or nothing fetched (unknown repository, fetch failed, not on main, already installed; with `--again`, nothing deployed yet or another request waits) | usage |
+| `zeus request <repo> [--again]` | a pending record was made | refused or nothing fetched (unknown repository, fetch failed, not on main, already waiting, already installed; with `--again`, nothing deployed yet, another request waits or a deploy runs) | usage |
 | `zeus decline <id> --reason <word>` | declined | no such request, not pending, log not writable | bad reason word |
 | `zeus approve <id> --sha <sha> --user <login> --ip <addr>` (Throne) or `zeus approve <id>` (ssh) | approved, logged, deploy started | refused (no identity, `--user` over ssh, not pending, expired, wrong sha, no longer on main, not typed yes, Janus refused), held (Janus failed), or approved but the deploy did not start | usage |
 | `zeus deploy <repo>` (ssh) | requested, approved, deploy started | as `request` and `approve` | usage |
