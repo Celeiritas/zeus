@@ -4,10 +4,12 @@ allowlist never triggers a fetch, and requests/ is empty after every run."""
 import http.server
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -315,6 +317,51 @@ class QueueTest(unittest.TestCase):
         self.message(self.remote.commit("4.9.1", branch="feature/x"))
         rec = self.run_queue(now=NOW + timedelta(hours=81))[0][0]
         self.assertEqual((rec["state"], "repeat" in rec), ("refused", False), "a real refusal is not a repeat")
+
+    def raw_server(self, serve):
+        """A socket on 127.0.0.1 that hands each connection to serve(connection) after reading the request."""
+        srv = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(srv.close)
+
+        def loop():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                with c:
+                    try:
+                        c.recv(4096)
+                        serve(c)
+                    except OSError:
+                        pass
+        threading.Thread(target=loop, daemon=True).start()
+        return "http://127.0.0.1:%d/api/health" % srv.getsockname()[1]
+
+    def test_a_health_answer_has_one_time_limit_in_all(self):
+        def drip(c):                                           # never 5 s without a byte, never done
+            c.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+            for _ in range(40):
+                c.sendall(b" ")
+                time.sleep(0.1)
+            c.sendall(b'{"version": "4.9.0"}')
+        url = self.raw_server(drip)
+        t0 = time.monotonic()
+        with mock.patch.object(deploy, "HTTP_S", 0.5), self.assertRaises(OSError):
+            deploy.http_answer(url)
+        self.assertLess(time.monotonic() - t0, 2.0)
+        with mock.patch.object(deploy, "HTTP_S", 0.5):
+            self.assertIn("no whole answer in 0.5 s", deploy.health_once("http", url, "4.9.0"))
+
+    def test_a_health_redirect_is_not_followed(self):
+        """Another address must not supply the version: a redirect is not a 200, so Zeus asks and a deploy is not healthy."""
+        sha = self.remote.commit("4.9.0")
+        self.live(sha, "4.9.0", {"version": "4.9.0"})
+        there = self.cfg.repos["you/app"].health["http"]
+        here = self.raw_server(lambda c: c.sendall(("HTTP/1.0 302 Found\r\nLocation: %s\r\n\r\n" % there).encode()))
+        self.cfg.repos["you/app"].health = {"http": here}
+        self.assertFalse(deploy.installed(self.store, self.cfg.repos["you/app"], sha))
+        self.assertIn("302", deploy.health_once("http", here, "4.9.0"))
 
     # superseding and expiry
     def test_a_second_commit_supersedes_the_first(self):

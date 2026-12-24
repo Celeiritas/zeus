@@ -2,13 +2,14 @@
 failure puts the previous approved commit back, a double failure alerts with both versions, and `zeus rollback` by hand
 goes one step back on the stack (refused when there is nothing to go back to). Built on the deploy tests' fixtures:
 the fixture script writes a marker as its "install", and FAKE_DEPLOY_ONLY makes only one version fail."""
+import gc
 import io
 import json
 import os
 from datetime import timedelta
 from unittest import mock
 
-from zeus import approve, deploy, log, rollback
+from zeus import approve, commands, deploy, log, rollback
 from tests.test_approve import IP, USER
 from tests.test_deploy import DeployBase
 from tests.test_queue import NOW, git
@@ -131,6 +132,111 @@ class RollbackTest(DeployBase):
         self.assertEqual(self.deploy(rec["id"]), 1)
         self.assertIn("is failed, not approved; nothing was run", self.out[0])
         self.assertEqual(len(self.runs()), 2, "systemd-run was started only by the two approvals")
+
+    # the same commit once more (zeus request --again)
+    def again(self, now=NOW + timedelta(minutes=5)):
+        rec = commands.request(self.store, self.cfg, "you/app", now=now, out=self.out.append, again=True)
+        self.assertEqual(self.approve(rec["id"], rec["sha"], now=now + timedelta(minutes=1)), 0, self.out)
+        return rec["id"]
+
+    def test_a_failed_install_again_puts_the_version_before_it_back(self):
+        first, second = self.live("4.9.0", "4.10.0")
+        by = self.state()["previous"]["approval"]
+        rid = self.again()
+        with mock.patch.dict(os.environ, {"FAKE_DEPLOY": "fail-install", "FAKE_DEPLOY_ONLY": "4.10.0"}):
+            self.assertEqual(self.deploy(rid), 1)
+        got = self.store.read(rid)
+        self.assertEqual((got["state"], got["deploy"]["restored"]), ("rolled-back", {"sha": first, "version": "4.9.0"}))
+        self.assertEqual(self.marker.read_text().split(), [first, rid, second, "4.9.0"])
+        self.assertIn("app 4.10.0 failed and 4.9.0 was put back", json.loads(self.alert.read_text())["message"])
+        self.assertIn("putting back 4.9.0 (%s), the version before it, because the install of 4.10.0 had begun" % first[:7], self.runlog(rid))
+        st = self.state()
+        self.assertEqual((st["deployed"]["sha"], st["previous"], st["history"]), (first, None, []), "4.9.0 is what runs now")
+        self.assertEqual((st["deployed"]["id"], st["deployed"]["approval"]), (rid, by), "and who approved 4.9.0 is still said")
+
+    def test_a_failed_install_again_that_cannot_be_put_back_names_the_version(self):
+        first, second = self.live("4.9.0", "4.10.0")
+        rid = self.again()
+        with mock.patch.dict(os.environ, {"FAKE_DEPLOY": "fail-install"}):
+            self.assertEqual(self.deploy(rid), 1)
+        self.assertEqual(json.loads(self.alert.read_text())["message"], "app 4.10.0 failed and 4.9.0 could not be restored")
+        self.assertEqual((self.state()["deployed"]["sha"], self.state()["previous"]["sha"]), (second, first), "Roll back still offers 4.9.0")
+
+    def test_a_failed_install_again_of_the_only_version_has_nothing_to_put_back(self):
+        self.live("4.9.0")
+        rid = self.again()
+        with mock.patch.dict(os.environ, {"FAKE_DEPLOY": "fail-install"}):
+            self.assertEqual(self.deploy(rid), 1)
+        self.assertEqual(json.loads(self.alert.read_text())["message"], "app 4.9.0 failed and there is no earlier approved commit to put back")
+
+    def test_install_again_is_refused_while_the_same_version_from_another_commit_deploys(self):
+        first, = self.live("4.9.0")
+        second, rec = self.approved("4.9.0")
+        now = NOW + timedelta(minutes=1)
+        self.assertIsNone(commands.request(self.store, self.cfg, "you/app", now=now, out=self.out.append, again=True))
+        self.assertIn("Zeus is deploying app 4.9.0 now", self.out[-1])
+        self.assertEqual(self.deploy(rec["id"]), 0, self.out)
+        self.assertEqual(self.store.pending(), [], "no card that would put the older commit back")
+
+    # what is on disk after a deploy that did not end well (state/<repo>.unfinished)
+    def installed(self, sha):
+        """Would a request for sha be refused as already installed? The program always answers 4.9.0."""
+        repo = self.cfg.repos["you/app"]
+        with mock.patch.object(deploy, "check_health_config", lambda r: ("http", "x")), \
+             mock.patch.object(deploy, "http_answer", lambda url: (200, {"version": "4.9.0"})):
+            return deploy.installed(self.store, repo, sha)
+
+    def test_already_installed_is_in_doubt_after_a_deploy_that_could_not_be_put_back(self):
+        first, = self.live("4.9.0")
+        self.assertTrue(self.installed(first))
+        second, rec = self.approved("4.9.0")
+        with mock.patch.dict(os.environ, {"FAKE_DEPLOY": "fail-install"}):
+            self.deploy(rec["id"])
+        self.assertEqual(self.state()["deployed"]["sha"], first)
+        self.assertFalse(self.installed(first), "the other commit's files may be there: ask")
+        third, rec = self.approved("4.9.0")
+        with mock.patch.dict(os.environ, {"FAKE_DEPLOY": "fail-build"}):
+            self.deploy(rec["id"])
+        self.assertFalse(self.installed(first), "a later deploy that changed nothing does not settle it")
+        rid = self.again()
+        self.assertEqual(self.deploy(rid), 0, self.out)
+        self.assertTrue(self.installed(first))
+
+    def test_a_failure_that_changed_nothing_or_was_put_back_leaves_no_doubt(self):
+        first, = self.live("4.9.0")
+        for fail, only in (("fail-build", ""), ("fail-install", "4.9.1")):
+            sha, rec = self.approved("4.9.1")
+            with mock.patch.dict(os.environ, {"FAKE_DEPLOY": fail, "FAKE_DEPLOY_ONLY": only}):
+                self.assertEqual(self.deploy(rec["id"]), 1)
+            self.assertTrue(self.installed(first), fail)
+
+    def test_already_installed_is_in_doubt_after_a_deploy_that_was_cut_off(self):
+        first, = self.live("4.9.0")
+        sha, rec = self.approved("4.9.0")
+        with mock.patch.object(deploy, "run_script", side_effect=SystemExit("power cut")), self.assertRaises(SystemExit):
+            self.deploy(rec["id"])
+        gc.collect()                                           # Windows: the run log is still open in the killed run
+        self.assertFalse(self.installed(first))
+
+    def test_a_note_that_cannot_be_read_means_ask_and_one_that_cannot_be_made_stops_the_deploy(self):
+        first, = self.live("4.9.0")
+        with mock.patch.object(deploy.os, "lstat", side_effect=PermissionError(13, "denied")):
+            self.assertFalse(self.installed(first))
+        (self.data / "state" / "you--app.unfinished").mkdir()              # nothing Zeus made; still a doubt
+        self.assertFalse(self.installed(first))
+        (self.data / "state" / "you--app.unfinished").rmdir()
+        sha, rec = self.approved("4.9.1")
+        with mock.patch.object(deploy.os, "open", side_effect=OSError(28, "No space left on device")):
+            self.assertEqual(self.deploy(rec["id"]), 1)
+        self.assertIn("No space left on device", self.store.read(rec["id"])["reason"])
+        self.assertEqual(self.marker.read_text().split()[0], first, "nothing was run")
+
+    def test_a_broken_state_file_does_not_stop_a_deploy(self):
+        self.live("4.9.0")
+        sha, rec = self.approved("4.9.1")
+        (self.data / "state" / "you--app.json").write_text("[1]")
+        self.assertEqual(self.deploy(rec["id"]), 0, self.out)
+        self.assertEqual((self.store.read(rec["id"])["state"], self.state()["deployed"]["sha"]), ("deployed", sha))
 
     # zeus rollback by hand
     def test_rollback_by_hand_goes_one_step_back(self):
