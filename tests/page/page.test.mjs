@@ -234,9 +234,9 @@ async function register() {
   await screen("setup-words");
   await desk("Is this your phone");
   await root("answer", { text: "yes" });
-  const said = (await desk("exactly these words")).said.join("\n");
-  assert.ok(said.replace(/ +/g, " ").includes(words), "the PC shows the phone's words: " + words);
-  await root("answer", { text: "yes" });
+  const said = (await desk("Type the five words the phone shows")).said.join("\n");
+  assert.ok(!said.includes(words.split(/\s+/).slice(0, 2).join(" ")), "the PC does not show them");
+  await root("answer", { text: words });
   await desk("Registered");
   assert.equal((await root("keys")).length, 5);
 }

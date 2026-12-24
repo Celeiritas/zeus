@@ -504,9 +504,9 @@ async function loadWords() {
 }
 
 function compare(words, wrongCode) {
-  show("Now look at the PC", h("p", {}, "The PC first asks whether this is your phone. Then it shows five words. They must be exactly these:"),
+  show("Now look at the PC", h("p", {}, "The PC first asks whether this is your phone. Then it asks for these five words. Type them there, in this order:"),
     h("p", { class: "card words" }, words.join(" ")),
-    h("p", {}, "Other words at the PC? Answer no there, and do not try again before you know why."),
+    h("p", {}, "The PC says they do not match, though you typed them right? Then stop, and do not try again before you know why."),
     h("p", { class: "quiet" }, "When the PC says “Registered”, check the keys here."),
     button("Check the keys", checkKeys, "main", "key"), button("The PC says that the code is wrong", wrongCode));
 }
