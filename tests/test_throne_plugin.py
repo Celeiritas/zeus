@@ -16,6 +16,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+from zeus import commands, config, queue
+
 R = Path(__file__).resolve().parent.parent
 SHA, PREV = "a" * 40, "b" * 40
 
@@ -54,14 +56,15 @@ class ThronePluginTest(unittest.TestCase):
         self.env.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def rec(self, rid, state="pending", folder="queue", **kw):
+    def rec(self, rid, state="pending", **kw):
+        """A record where Zeus himself puts one in that state (Store.write); returns its path."""
         r = {"id": rid, "action": "deploy", "state": state, "repo": "you/argus-ui", "sha": SHA, "previous": PREV,
              "subject": "Mentor: Learn phase", "version": "4.9.0", "checks": "success", "changelog": ["- Learn cards"],
              "files": 12, "rules_changed": [], "expires": stamp(self.now + timedelta(days=2)), "approval": None, "deploy": None}
         r.update(kw)
-        path = self.data / folder / (rid + ".json")
-        path.write_text(json.dumps(r), encoding="utf-8")
-        return path
+        store = queue.Store(self.data)
+        store.write(r)
+        return (store.done if state in queue.DONE else store.queue) / (rid + ".json")
 
     # ---- reads ----
     def test_empty(self):
@@ -69,7 +72,7 @@ class ThronePluginTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual((s["waiting"], s["deploying"], s["history"], s["alert"]), ([], [], [], None))
         self.assertEqual([d["repo"] for d in s["deployed"]], ["you/argus-ui", "you/hermes"])
-        self.assertEqual(s["line"], "Nothing waiting")
+        self.assertEqual(s["line"], "Nothing needs your yes")
 
     def test_waiting_newest_first_and_expired_shown_without_writing(self):
         self.rec("20261021-090000-argus-ui-aaaaaaa")
@@ -89,7 +92,7 @@ class ThronePluginTest(unittest.TestCase):
 
     def test_deploying_stages_from_the_log(self):
         rid = "20261021-090000-argus-ui-aaaaaaa"
-        self.rec(rid, state="deploying", folder="queue/.done")
+        self.rec(rid, state="deploying", deploy={"run_started": stamp(self.now)})
         (self.data / "log" / ("deploy-%s.log" % rid)).write_text(
             "zeus: 2026-10-21T09:00:01 deploying you/argus-ui 4.9.0 (aaaaaaa)\nzeus: 2026-10-21T09:00:02 checked out aaaaaaa (detached) in ~/src/argus-ui\n"
             "zeus: 2026-10-21T09:00:03 running scripts/deploy.sh --no-pull\nbuilding...\n", encoding="utf-8")
@@ -98,6 +101,67 @@ class ThronePluginTest(unittest.TestCase):
                          [("fetch", "done"), ("checkout", "done"), ("build", "now"), ("install", "todo"), ("health", "todo")])
         self.assertIn("building...", s["deploying"][0]["tail"])
         self.assertEqual(s["history"], [], "a running deploy is not history yet")
+
+    def test_the_page_and_zeus_status_agree_on_what_runs(self):
+        """One rule in two files (the plugin is installed on its own): approved or deploying, and the run is alive."""
+        ago = lambda **kw: stamp(self.now - timedelta(**kw))
+        for i, (state, run, alive) in enumerate((
+                ("approved", None, True), ("approved", {"started": True, "at": ago(seconds=5)}, True),
+                ("approved", {"started": False, "error": "no systemd", "at": ago(seconds=5)}, False),
+                ("approved", {"started": True, "at": ago(hours=1)}, False), ("deploying", {"run_started": ago(seconds=5)}, True),
+                ("deploying", {"run_started": ago(hours=1)}, False), ("deploying", {}, False), ("deploying", {"run_started": 7}, False),
+                ("deploying", {"run_started": stamp(self.now + timedelta(hours=1))}, False))):       # the clock was set back
+            path = self.rec("20261021-090000-argus-ui-aaaaaaa", state=state, deploy=run, version="4.9.%d" % i,
+                            approval={"at": ago(seconds=9)} if run is None else None)
+            before = path.read_bytes()
+            for held in (False, True):
+                page = self.p.snapshot(self.now)
+                if held:
+                    with queue.Lock(queue.Store(self.data).run_lock("20261021-090000-argus-ui-aaaaaaa")):
+                        page, doc = self.p.snapshot(self.now), commands.status(queue.Store(self.data), None, self.now)
+                    alive = (run or {}).get("started") is not False
+                else:
+                    with queue.Lock(self.data / "lock"):        # another repository deploys: says nothing about this one
+                        page, doc = self.p.snapshot(self.now), commands.status(queue.Store(self.data), None, self.now)
+                self.assertEqual([len(page["deploying"]), len(doc["deploying"])], [int(alive)] * 2, (state, run, held))
+                self.assertEqual([(r["state"], r["reason"]) for r in page["history"]], [(r["state"], r["reason"]) for r in doc["history"]])
+                self.assertEqual([r["state"] for r in page["history"]], [] if alive else ["failed"], (state, run, held))
+            self.assertEqual(path.read_bytes(), before, "a read writes nothing")
+
+    def test_a_deploy_that_moves_on_while_the_page_is_read_is_not_called_cut_off(self):
+        rid, long_ago = "20261021-090000-argus-ui-aaaaaaa", {"run_started": stamp(self.now - timedelta(hours=1))}
+        for before, after, want in (("deploying", "deployed", ([], ["deployed"])), ("approved", "deploying", (["deploying"], []))):
+            for look in ("page", "status"):
+                self.rec(rid, state=before, deploy=long_ago)
+                store = queue.Store(self.data)
+                module = self.p if look == "page" else queue
+
+                def ended(*a):                                 # the record was read; now the run moves on, then the look at its lock
+                    self.rec(rid, state=after, deploy=long_ago)
+                    return False
+                with mock.patch.object(module, "lock_held", ended):
+                    s = self.p.snapshot(self.now) if look == "page" else commands.status(store, None, self.now)
+                self.assertEqual(([r["state"] for r in s["deploying"]], [r["state"] for r in s["history"]]), want, look)
+
+    def test_the_page_skips_what_a_kill_left_behind(self):
+        rid = "20261021-090000-argus-ui-aaaaaaa"
+        for before, after in (("pending", "declined"), ("deploying", "deployed")):
+            left = self.rec(rid, state=before).read_bytes()
+            self.rec(rid, state=after)
+            (self.data / "queue" / (rid + ".json")).write_bytes(left)
+            s = self.p.snapshot(self.now)
+            self.assertEqual((s["waiting"], s["deploying"], [r["state"] for r in s["history"]]), ([], [], [after]))
+            (self.data / "queue" / (rid + ".json")).unlink()
+
+    def test_repeat_requests_never_push_history_off_the_page(self):
+        self.rec("20261021-090000-argus-ui-aaaaaaa", state="failed", reason="the build failed")
+        self.rec("20261020-090000-argus-ui-aaaaaaa", state="refused", reason="already waiting as x; nothing was fetched")
+        for i in range(90):
+            self.rec("20261022-0900%02d-argus-ui-aaaaaaa-%d" % (i % 60, i), state="refused", reason="already installed", repeat="installed")
+        s = self.p.snapshot(self.now)
+        self.assertEqual([r["reason"] for r in s["history"]], ["the build failed", "already waiting as x; nothing was fetched"],
+                         "a record from before 0.8.3 has no `repeat`: it stays an ordinary row")
+        self.assertEqual((len(s["repeats"]), {r["repeat"] for r in s["repeats"]}), (60, {"installed"}))
 
     def test_stages_when_it_ended(self):
         lines = ["zeus: t deploying", "zeus: t checked out", "zeus: t running scripts/deploy.sh --no-pull", "ZEUS_STAGE=install"]
@@ -115,11 +179,11 @@ class ThronePluginTest(unittest.TestCase):
         d = s["deployed"][0]
         self.assertEqual((d["deployed"]["version"], d["previous"]["version"]), ("4.9.0", "4.8.0"))
         self.assertIsNone(s["deployed"][1]["deployed"])
-        self.assertEqual(s["line"], "Nothing waiting · argus-ui 4.9.0 deployed", "no health address answers: Zeus's record, never \"live\"")
+        self.assertEqual(s["line"], "Nothing needs your yes · argus-ui 4.9.0 deployed", "no health address answers: Zeus's record, never \"live\"")
 
     def test_history_marks_logs_and_alert(self):
         rid = "20261021-090000-argus-ui-aaaaaaa"
-        self.rec(rid, state="failed", folder="queue/.done", reason="build failed")
+        self.rec(rid, state="failed", reason="build failed")
         (self.data / "log" / ("deploy-%s.log" % rid)).write_text("zeus: t deploying\n", encoding="utf-8")
         (self.tmp / "alert.json").write_text(json.dumps({"job": "zeus-deploy", "level": "warn", "message": "argus-ui 4.9.0 failed before the install"}), encoding="utf-8")
         s = self.p.snapshot(self.now)
@@ -127,7 +191,7 @@ class ThronePluginTest(unittest.TestCase):
         self.assertEqual(s["alert"]["message"], "argus-ui 4.9.0 failed before the install")
 
     def test_home_status(self):
-        self.assertEqual(self.p.get("status", {}, Ctx())[1], {"line": "Nothing waiting", "needs": False, "action": "", "count": 0})
+        self.assertEqual(self.p.get("status", {}, Ctx())[1], {"line": "Nothing needs your yes", "needs": False, "action": "", "count": 0})
         self.rec("20261021-090000-argus-ui-aaaaaaa")
         st = self.p.get("status", {}, Ctx())[1]
         self.assertEqual((st["needs"], st["action"], st["count"]), (True, "Review argus-ui 4.9.0", 1))
@@ -135,10 +199,26 @@ class ThronePluginTest(unittest.TestCase):
         self.assertEqual(self.p.get("status", {}, Ctx())[1]["action"], "Review 2 deploys")
         self.assertLessEqual(len(self.p.home_status()["action"]), 32)
 
+    def test_a_held_request_needs_the_owner_too(self):
+        self.rec("20261021-090000-argus-ui-aaaaaaa", state="held")
+        self.assertEqual(self.p.get("status", {}, Ctx())[1], {"line": "1 deploy waiting", "needs": True,
+                                                              "action": "Review argus-ui 4.9.0", "count": 1})
+        s = self.p.get("summary", {}, Ctx())[1]
+        self.assertEqual((s["deploys"], s["needs_you"]), (1, 1))
+
+    def test_an_entry_zeus_would_not_use_is_not_offered(self):
+        """The same check as Store.deployed(): Roll back must not name a version Zeus would not put back."""
+        good = {"sha": SHA, "version": "4.9.0"}
+        for bad in ({"version": "4.8.0"}, {"sha": "abc", "version": "4.8.0"}, {"sha": PREV, "version": 4.8}, {"sha": 5}, "x", None):
+            for deployed, previous in ((good, bad), (bad, good)):
+                (self.data / "state" / "you--argus-ui.json").write_text(json.dumps({"deployed": deployed, "previous": previous}), encoding="utf-8")
+                row, st = self.p.snapshot(self.now)["deployed"][0], queue.Store(self.data).deployed("you/argus-ui")
+                self.assertEqual((row["deployed"], row["previous"]), (st["deployed"], st["previous"]), bad)
+
     def test_log_endpoint(self):
         self.assertEqual(self.p.get("log", {"id": ["../../etc/passwd"]}, Ctx())[0], 400)
         rid = "20261021-090000-argus-ui-aaaaaaa"
-        self.rec(rid, state="deployed", folder="queue/.done")
+        self.rec(rid, state="deployed")
         (self.data / "log" / ("deploy-%s.log" % rid)).write_text("".join("line %d\n" % i for i in range(200)), encoding="utf-8")
         code, doc = self.p.get("log", {"id": [rid]}, Ctx())
         self.assertEqual((code, len(doc["lines"]), doc["lines"][-1], doc["state"]), (200, 80, "line 199", "deployed"))
@@ -185,6 +265,9 @@ class ThronePluginTest(unittest.TestCase):
         self.assertEqual(self.call("rollback", {"repo": "you/argus-ui", "sha": PREV}, {"Tailscale-User-Login": "owner@example.com"})[2]["argv"][1:],
                          ["rollback", "you/argus-ui", "--sha", PREV, "--user", "owner@example.com"])
         self.assertEqual(self.call("recheck", {"repo": "you/argus-ui"})[2]["argv"][1:], ["request", "you/argus-ui"])
+        self.assertEqual(self.call("recheck", {"repo": "you/argus-ui", "again": True})[2]["argv"][1:], ["request", "you/argus-ui", "--again"])
+        self.assertEqual(self.call("recheck", {"repo": "you/argus-ui", "again": "--file=x"})[2]["argv"][1:], ["request", "you/argus-ui"],
+                         "only a plain true asks to install again; nothing from the page becomes an argument")
         self.assertEqual(self.call("seen", {})[2]["argv"][1:], ["seen"])
 
     def test_zeus_missing_or_slow(self):
@@ -240,9 +323,9 @@ class ThronePluginTest(unittest.TestCase):
         self.assertEqual(json.loads(json.dumps(doc))["asks"][0]["title"], hostile, "the page gets the text as it was asked")
 
     def test_home_status_and_summary_count_asks(self):
-        self.assertEqual(self.p.get("summary", {}, Ctx()), (200, {"asks": 0, "deploys": 0, "needs_you": 0, "line": "Nothing waiting", "stale": 0}))
+        self.assertEqual(self.p.get("summary", {}, Ctx()), (200, {"asks": 0, "deploys": 0, "needs_you": 0, "line": "Nothing needs your yes", "stale": 0}))
         self.ask("ask-20261109-080000-zeus")
-        self.assertEqual(self.p.get("status", {}, Ctx())[1], {"line": "1 question for you · no deploys waiting", "needs": True,
+        self.assertEqual(self.p.get("status", {}, Ctx())[1], {"line": "1 question for you", "needs": True,
                                                               "action": "Answer 1 question", "count": 1})
         self.ask("ask-20261109-070000-hub")
         self.rec("20261021-090000-argus-ui-aaaaaaa")
@@ -400,6 +483,21 @@ class ThronePluginTest(unittest.TestCase):
         self.assertEqual(self.p.snapshot(self.now)["deployed"][0]["running"], {"version": "4.37.0"}, "asked again after 30 s")
         self.assertEqual(len(asked), 2)
 
+    def test_a_request_for_what_is_installed_needs_nobody(self):
+        """From Hermes's message to Home: the commit Zeus deployed last, and the program answers with its version."""
+        port, _ = self.health_server(lambda path: (200, {}, b'{"version": "4.36.0"}'))
+        self.state("4.36.0")
+        cfg = config.Config(Path(os.environ["ZEUS_CONFIG"]))
+        cfg.repos["you/argus-ui"] = config.Repo("you/argus-ui", {"url": str(self.tmp / "nowhere.git"),
+                                                                 "health": {"http": "http://127.0.0.1:%d/api/health" % port}})
+        (self.data / "requests").mkdir()
+        (self.data / "requests" / "argus-ui-aaaaaaa.json").write_text(json.dumps(
+            {"type": "deploy-request", "repo": "you/argus-ui", "sha": SHA, "previous": PREV, "version": "4.36.0"}), encoding="utf-8")
+        [rec] = queue.process(queue.Store(self.data), cfg)
+        self.assertEqual((rec["state"], rec["reason"]), ("refused", "already installed"))
+        self.assertEqual(self.p.get("status", {}, Ctx())[1],
+                         {"line": "Nothing needs your yes · argus-ui 4.36.0 deployed", "needs": False, "action": "", "count": 0})
+
     def test_a_request_older_than_what_runs_is_stale_and_needs_nobody(self):
         port, _ = self.health_server(lambda path: (200, {}, b'{"version": "4.36.0"}'))
         self.config({"http": "http://127.0.0.1:%d/api/health" % port})
@@ -410,7 +508,7 @@ class ThronePluginTest(unittest.TestCase):
         s = self.p.snapshot(self.now)
         self.assertEqual([r["stale"] for r in s["waiting"]], [True])
         day = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[fri.weekday()]
-        self.assertEqual(s["line"], "Nothing waiting · 1 old request, expires %s · argus-ui 4.36.0 running" % day)
+        self.assertEqual(s["line"], "Nothing needs your yes · 1 old request, expires %s · argus-ui 4.36.0 running" % day)
         self.assertNotIn(" live", s["line"])
         self.assertEqual(self.p.get("status", {}, Ctx())[1], {"line": s["line"], "needs": False, "action": "", "count": 0})
         self.assertEqual(self.p.get("summary", {}, Ctx())[1], {"asks": 0, "deploys": 0, "needs_you": 0, "line": s["line"], "stale": 1})
@@ -454,7 +552,7 @@ class ThronePluginTest(unittest.TestCase):
         d = s["deployed"][0]
         self.assertEqual((d["repo"], d["kind"], d["deployed"]["version"], d["previous"]["version"], d["running"], d["drift"]),
                          ("you/argus-ui", "git", "4.33.0", "4.32.0", None, "unknown"))
-        for k in ("at", "line", "asks", "asked", "waiting", "deploying", "deployed", "history", "alert"):
+        for k in ("at", "line", "asks", "asked", "waiting", "deploying", "deployed", "history", "repeats", "alert"):
             self.assertIn(k, s)
         self.assertEqual(set(self.p.summary()) - {"stale"}, {"asks", "deploys", "needs_you", "line"})
 

@@ -4,7 +4,7 @@ Reads are file reads under Zeus's data folder (queue/, queue/.done/, state/, log
 request past its expiry is shown as expired, and Zeus marks it so himself when he next reads the queue. Since 0.7.0 a
 read also asks each repository's `health.http` address on 127.0.0.1 which version really runs (`running_version()`:
 GET only, 1 s, kept 30 s), so the page never calls an older record "live"; a write never asks. The decision
-inbox (queue/ask-*.json, docs/design.md §14) is read the same way: open asks under "Needs your answer", and a tap on an
+inbox (queue/ask-*.json, docs/design.md §14) is read the same way: open asks come first under "Needs your yes", and a tap on an
 option runs `zeus answer <id> --index <n>`. Every write
 runs the zeus command with fixed arguments and returns what Zeus said; Zeus (and Janus behind him) decides. The plugin
 never decides, never writes a file and never runs a shell.
@@ -17,7 +17,7 @@ import socket
 import subprocess
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ID = re.compile(r"^\d{8}-\d{6}-[A-Za-z0-9._-]{1,100}$")
@@ -27,13 +27,14 @@ WORD = re.compile(r"^[a-z][a-z-]{0,23}$")
 REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")   # owner/name: never "..", never a flag
 WAITING = ("pending", "held")
 RUNNING = ("approved", "deploying")
+START_S = 120         # after the yes, a deploy-run may take this long to start (zeus/queue.py)
 STAGES = ("fetch", "checkout", "build", "install", "health")
 # what each stage leaves in log/deploy-<id>.log (zeus/deploy.py): the stage has begun once one of its marks is there.
 # A staged pack (docs/design.md §15) has no checkout or build of its own: its pack check and install script stand in.
 MARKS = (("fetch", ("zeus: ",)), ("checkout", ("checked out ", "pack checked: ")),
          ("build", ("running scripts/deploy.sh", "running the install script")),
          ("install", ("ZEUS_STAGE=install",)), ("health", ("health: ",)))
-HISTORY = 60          # rows the page gets; everything stays in queue/.done/
+HISTORY = 60          # rows the page gets, and as many repeat requests; everything stays in queue/.done/
 ASKED = 10            # answered and expired asks the page gets; every record stays in queue/
 TAIL = 80             # log lines the page gets
 # What really runs (0.7.0): a repository whose health is { "http": ... } is asked for its JSON `version`. Only this machine
@@ -65,22 +66,19 @@ def _read(p):
         return None
 
 
-def _records(folder, limit=None):
-    """The records in a folder, newest first (an id starts with its time). Broken files are skipped, never fixed."""
+def _records(folder):
+    """The records in a folder, newest first (an id starts with its time), read one by one. Broken files are skipped,
+    never fixed."""
     try:
         paths = sorted(Path(folder).glob("*.json"), reverse=True)
     except OSError:
-        return []
-    out = []
+        return
     for p in paths:
         if p.name.startswith("ask-"):       # the decision inbox's records share queue/; asks() reads them
             continue
         rec = _read(p)
         if rec and isinstance(rec.get("id"), str):
-            out.append(rec)
-            if limit and len(out) >= limit:
-                break
-    return out
+            yield rec
 
 
 def _when(s):
@@ -89,6 +87,40 @@ def _when(s):
         return t if t.tzinfo else t.astimezone()
     except ValueError:
         return None
+
+
+def lock_held(rid):
+    """Does this request's deploy-run live? It holds a lock of its own for as long as it does (zeus/queue.py run_lock()
+    and lock_held(), the same)."""
+    try:
+        f = open(data() / "runs" / (rid + ".lock"), "rb")
+    except OSError:
+        return False
+    with f:
+        try:
+            try:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except ImportError:                          # a Windows PC running the tests
+                import msvcrt
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            return True
+    return False
+
+
+def run_ended(rec, now, held):
+    """Why an approved or deploying record is not running any more, or None while it is: the rule of zeus/queue.py
+    run_ended(), here again because the plugin is installed on its own (a test holds the two together)."""
+    run = rec.get("deploy") if isinstance(rec.get("deploy"), dict) else {}
+    if run.get("started") is False:
+        return "approved, but the deploy did not start: %s" % run.get("error")
+    approval = rec.get("approval") if isinstance(rec.get("approval"), dict) else {}
+    began = _when(run.get("run_started") or run.get("at") or approval.get("at"))
+    if held or (began and abs(now - began) < timedelta(seconds=START_S)):
+        return None
+    return "the deploy was cut off before it ended" if rec["state"] == "deploying" else "approved, but the deploy never ran"
 
 
 def _config():
@@ -223,6 +255,13 @@ def drift(running, deployed):
     return "same" if a == b else "newer" if a > b else "older"
 
 
+def _entry(e):
+    """An entry of a state file, or None when Zeus would not use it either (zeus/queue.py _entry(), the same check)."""
+    good = isinstance(e, dict) and isinstance(e.get("sha"), str) and SHA.match(e["sha"]) \
+        and (e.get("version") is None or isinstance(e["version"], str))
+    return e if good else None
+
+
 def deployed_now():
     """Per repository: Zeus's own record (state/<owner>--<name>.json `deployed`), what a rollback would put back
     (`previous`), and (0.7.0) what really answers now (`running`) with how the two compare (`drift`)."""
@@ -231,8 +270,7 @@ def deployed_now():
     repos = repos if isinstance(repos, dict) else {}
     for key in repo_keys():
         st = _read(data() / "state" / (key.replace("/", "--") + ".json")) or {}
-        live = st.get("deployed") if isinstance(st.get("deployed"), dict) else None
-        prev = st.get("previous") if isinstance(st.get("previous"), dict) else None
+        live, prev = _entry(st.get("deployed")), _entry(st.get("previous"))
         health = repos.get(key, {}).get("health") if isinstance(repos.get(key), dict) else None
         url = health.get("http") if isinstance(health, dict) else None
         v = running_version(url) if isinstance(url, str) and HEALTH_URL.fullmatch(url) else None
@@ -291,28 +329,41 @@ def snapshot(now=None):
     """Everything the page shows, from files only. Nothing is written."""
     now = now or datetime.now(timezone.utc).astimezone()
     q = data() / "queue"
-    waiting, expired = [], []
-    for rec in _records(q):
-        if rec.get("state") not in WAITING:
+    waiting, deploying, ended, real, repeats = [], [], [], [], []
+    for rec in _records(q):                 # Zeus keeps what waits and what runs here, everything else in .done/
+        name = rec["id"] + ".json"
+        if (q / ".done" / name).exists():   # it ended; a kill kept this older copy (zeus/queue.py write())
             continue
-        exp = _when(rec.get("expires"))
-        if exp and exp <= now:          # shown as expired now; Zeus records it when he next lists the queue
-            expired.append(dict(rec, state="expired", reason=rec.get("reason") or "expired before anyone approved it"))
-        else:
-            waiting.append(rec)
-    done = _records(q / ".done", limit=HISTORY + 20)
-    deploying = []
-    for rec in done:
         if rec.get("state") in RUNNING:
-            lines = log_tail(rec["id"], 15)
-            deploying.append(dict(rec, stages=stages(rec, lines), tail=lines))
-    history = expired + [dict(r, has_log=log_path(r["id"]).is_file()) for r in done if r.get("state") not in RUNNING]
+            why = run_ended(rec, now, lock_held(rec["id"]))
+            seen = _read(q / name) if why else rec
+            if not seen or seen.get("state") not in RUNNING:    # it ended between the two looks: it is in .done/ now
+                continue
+            if why and seen["state"] == rec["state"]:           # a reboot or a kill: shown as failed, nothing is written
+                ended.append(dict(rec, state="failed", reason=why))
+            else:
+                rec = seen
+                lines = log_tail(rec["id"], 15)
+                deploying.append(dict(rec, stages=stages(rec, lines), tail=lines))
+        elif rec.get("state") in WAITING:
+            exp = _when(rec.get("expires"))
+            if exp and exp <= now:          # shown as expired now; Zeus records it when he next lists the queue
+                ended.append(dict(rec, state="expired", reason=rec.get("reason") or "expired before anyone approved it"))
+            else:
+                waiting.append(rec)
+    for rec in _records(q / ".done"):       # each kind has its own rows, so repeats never push out what happened
+        (repeats if rec.get("repeat") else real).append(rec)
+        if len(real) >= HISTORY:
+            break
+    history = [dict(r, has_log=log_path(r["id"]).is_file())
+               for r in sorted(ended + real, key=lambda r: r["id"], reverse=True)[:HISTORY]]
     live = deployed_now()
     waiting = [dict(r, stale=is_stale(r, live)) for r in waiting]
     opened, asked = asks(now)
     return {"at": now.isoformat(timespec="seconds"), "line": status_line(waiting, live, opened, now),
             "asks": opened, "asked": asked,
-            "waiting": waiting, "deploying": deploying, "deployed": live, "history": history[:HISTORY], "alert": alert()}
+            "waiting": waiting, "deploying": deploying, "deployed": live, "history": history,
+            "repeats": repeats[:HISTORY], "alert": alert()}
 
 
 def _day(iso, now):
@@ -324,13 +375,15 @@ def _day(iso, now):
 
 
 def status_line(waiting, live, opened=(), now=None):
-    """One sentence: questions, deploys that need a yes, old requests (older than what runs; they expire by
-    themselves), and per repository the version that runs ("running") or, when nothing answers, Zeus's last deploy."""
+    """One sentence: questions and deploys that need a yes (or "Nothing needs your yes"), old requests (older than what
+    runs; they expire by themselves), and per repository the version that runs ("running") or, when nothing answers,
+    Zeus's last deploy."""
     now = now or datetime.now(timezone.utc).astimezone()
     old = [r for r in waiting if r.get("stale")]
     n, q = len(waiting) - len(old), len(opened)
     parts = ["%d question%s for you" % (q, "" if q == 1 else "s")] if q else []
-    parts.append("%d deploy%s waiting" % (n, "" if n == 1 else "s") if n else "Nothing waiting" if not q else "no deploys waiting")
+    if n or not q:
+        parts.append("%d deploy%s waiting" % (n, "" if n == 1 else "s") if n else "Nothing needs your yes")
     if len(old) == 1:
         parts.append("1 old request, expires %s" % _day(old[0].get("expires"), now))
     elif old:
@@ -349,7 +402,7 @@ def home_status():
     count too: a question waiting for an answer needs the owner as much as a deploy waiting for a yes. An old request
     (stale: older than what runs) needs nobody and is not counted."""
     s = snapshot()
-    w = [r for r in s["waiting"] if r.get("state") == "pending" and not r.get("stale")]
+    w = [r for r in s["waiting"] if not r.get("stale")]       # held ones too: only the owner can go on with those
     q = len(s["asks"])
     if q and w:
         action = "Answer %d, review %d" % (q, len(w))
@@ -366,7 +419,7 @@ def home_status():
 def summary():
     """GET api/throne/summary: the counts Elaia's Home (or any page) can show without reading the whole Throne."""
     s = snapshot()
-    deploys = len([r for r in s["waiting"] if r.get("state") == "pending" and not r.get("stale")])
+    deploys = len([r for r in s["waiting"] if not r.get("stale")])
     return {"asks": len(s["asks"]), "deploys": deploys, "needs_you": len(s["asks"]) + deploys, "line": s["line"],
             "stale": len([r for r in s["waiting"] if r.get("stale")])}
 
@@ -428,7 +481,7 @@ def post(path, body, ctx):
     elif path == "recheck":
         if not REPO.match(repo):
             return 400, {"ok": False, "msg": "bad repository"}
-        args = ["request", repo]
+        args = ["request", repo] + (["--again"] if body.get("again") is True else [])
     elif path == "seen":
         args = ["seen"]
     elif path == "answer":

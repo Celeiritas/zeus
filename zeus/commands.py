@@ -11,6 +11,7 @@ from zeus import config, log, queue, version
 
 REASON = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 CHANGELOG_LINES = 10
+HISTORY = 10          # rows `zeus status` shows; everything stays in queue/.done/
 
 
 def _blob(fetch, sha, name):
@@ -33,9 +34,11 @@ def changelog_lines(text):
     return lines
 
 
-def request(store, cfg, repo_key, now=None, out=None):
-    """A record for the current main of an allowlisted repository, through the same admission as a Hermes message.
-    Returns the record, or None when nothing was fetched (unknown repository, broken config)."""
+def request(store, cfg, repo_key, now=None, out=None, again=False):
+    """A record for the current main of an allowlisted repository, through the same admission as a Hermes message;
+    with again, for the commit Zeus deployed last, so it can be installed once more. Returns the record, or None when
+    there is none (unknown repository, broken config, a failed fetch, nothing to install again, or not now: another
+    request waits or a deploy runs)."""
     now = now or queue.now_local()
     out = out or (lambda s: None)
     if cfg is None or repo_key not in cfg.repos:
@@ -50,53 +53,70 @@ def request(store, cfg, repo_key, now=None, out=None):
     if not fetch.run():
         out("zeus request: " + fetch.error)
         return None
-    code, sha, err = queue.git(["rev-parse", "refs/remotes/origin/" + config.BRANCH], cwd=fetch.where)
-    sha = sha.strip()
-    if code != 0 or not queue.SHA.match(sha):
-        out("zeus request: cannot read %s of %s after the fetch: %s" % (config.BRANCH, repo_key, err.strip()))
-        return None
-    deployed = store.deployed(repo_key) or {}
-    previous = ((deployed.get("deployed") or {}).get("sha")) if isinstance(deployed.get("deployed"), dict) else None
+    previous = ((store.deployed(repo_key) or {}).get("deployed") or {}).get("sha")
+    if again:
+        sha = previous
+        if not sha:
+            out("zeus request: Zeus has not deployed %s yet; there is nothing to install again." % repo_key)
+            return None
+    else:
+        code, sha, err = queue.git(["rev-parse", "refs/remotes/origin/" + config.BRANCH], cwd=fetch.where)
+        sha = sha.strip()
+        if code != 0 or not queue.SHA.match(sha):
+            out("zeus request: cannot read %s of %s after the fetch: %s" % (config.BRANCH, repo_key, err.strip()))
+            return None
     code, subject, err = queue.git(["log", "-1", "--format=%s", sha], cwd=fetch.where)
     ver = _blob(fetch, sha, "VERSION")
     msg = {"type": queue.MESSAGE_TYPE, "repo": repo_key, "sha": sha,
-           "previous": previous if previous and queue.SHA.match(previous) else None,
+           "previous": previous,
            "subject": subject.strip() if code == 0 else "", "version": (ver or "").strip(), "checks": "none",
            "changelog": changelog_lines(_blob(fetch, sha, "CHANGELOG.md")), "seen": queue.stamp(now)}
-    rec = queue.admit(store, cfg, msg, now)
-    out(queue.line(rec))
+    try:
+        rec = queue.admit(store, cfg, msg, now, again=again)
+    except queue.NotNow as e:
+        out("zeus request: %s" % e)
+        return None
+    out("Nothing new: %s %s is already installed." % (repo_key.split("/")[-1], rec["version"] or sha[:7])
+        if rec.get("repeat") == "installed" else queue.line(rec))
     return rec
 
 
 def decline(store, rid, reason, user=None, ip=None, now=None, out=None):
-    """pending → declined with a signed line in the approvals log and no Janus call. Returns the exit status."""
+    """A waiting request (pending or held), or one whose deploy has not begun (approved) → declined, with a signed line in the approvals log and no Janus call. Returns
+    the exit status."""
     now = now or queue.now_local()
     out = out or (lambda s: None)
     if not REASON.match(reason or ""):
         out("zeus decline: the reason is one word of lowercase letters, digits and dashes (e.g. not-now), not %r." % reason)
         return 2
-    queue.expire(store, now)
-    rec = store.read(rid)
-    if rec is None:
-        out("zeus decline: no request %s." % rid)
-        return 1
-    if rec["state"] != queue.PENDING:
-        out("zeus decline: %s is %s, not pending; only a waiting request can be declined." % (rid, rec["state"]))
-        return 1
     by = {"user": user or getpass.getuser(), "via": "elaia" if user else "ssh"}
     if ip:
         by["ip"] = ip
-    try:
-        entry = log.append(store, {"t": queue.stamp(now), "id": rid, "action": "decline", "repo": rec["repo"],
-                                   "sha": rec["sha"], "version": rec["version"], "by": by, "reason": reason,
-                                   "janus": "not asked", "zeus": version()}, when=now)
-    except log.LogError as e:
-        out("zeus decline: " + str(e))
-        return 1
-    rec["state"] = "declined"
-    rec["reason"] = reason
-    rec["approval"] = {"decision": "declined", "by": by, "at": entry["t"], "reason": reason}
-    store.write(rec)
+    with store.lock():
+        queue.expire(store, now)
+        rec = store.read(rid)
+        if rec is None:
+            out("zeus decline: no request %s." % rid)
+            return 1
+        if "declined" not in queue.NEXT.get(rec["state"], ()):
+            out("zeus decline: %s is %s, not pending; only a waiting request can be declined." % (rid, rec["state"]))
+            return 1
+        try:
+            entry = log.sign({"t": queue.stamp(now), "id": rid, "action": "decline", "repo": rec["repo"],
+                              "sha": rec["sha"], "version": rec["version"], "by": by, "reason": reason,
+                              "janus": "not asked", "zeus": version()})
+        except log.LogError as e:
+            out("zeus decline: " + str(e))
+            return 1
+        rec["state"] = "declined"
+        rec["reason"] = reason
+        rec["approval"] = {"decision": "declined", "by": by, "at": entry["t"], "reason": reason, "sig": entry["sig"]}
+        store.advance(rec)                      # first the record, as in approve.write_yes(): a kill must never leave a
+        try:                                    # signed no that is still installed; verify-log names a missing line
+            log.add(store, entry, when=now)
+        except OSError as e:
+            out("zeus decline: %s is declined, but the signed line could not be written (%s)." % (rid, e))
+            return 1
     out(queue.line(rec))
     return 0
 
@@ -105,17 +125,16 @@ def status(store, cfg, now=None):
     """The status document (docs/contract.md): deployed per repository, the queue, what is deploying, history."""
     now = now or queue.now_local()
     pending = queue.listing(store, now)
-    history = store.history()
-    deployed = {}
-    for key in (cfg.repos if cfg else {}):
-        st = store.deployed(key)
-        deployed[key] = (st or {}).get("deployed") if isinstance(st, dict) else None
-    deploying = [r for r in history if r.get("state") in ("approved", "deploying")]
+    running, cut = store.runs(now)
+    ended = store.history()
+    history = sorted(cut + [r for r in ended if not r.get("repeat")], key=lambda r: str(r.get("id")), reverse=True)
+    deployed = {key: (store.deployed(key) or {}).get("deployed") for key in (cfg.repos if cfg else {})}
     return {"zeus": version(), "at": queue.stamp(now),
             "deployed": deployed,
             "queue": pending,
-            "deploying": deploying,
-            "history": [r for r in history if r.get("state") not in ("approved", "deploying")][:10],
+            "deploying": running,
+            "history": history[:HISTORY],
+            "repeat_count": len([r for r in ended if r.get("repeat")]),
             "line": status_line(deployed, pending)}
 
 
@@ -141,6 +160,9 @@ def text(doc):
                                               if d else "nothing deployed by Zeus yet"))
     for r in doc["history"]:
         lines.append("  history   " + queue.line(r))
+    n = doc["repeat_count"]
+    if n:
+        lines.append("  repeats   %d request%s for what was installed or waiting already" % (n, "" if n == 1 else "s"))
     return "\n".join(lines)
 
 
@@ -158,7 +180,7 @@ def main_request(args):
     cfg = _config(args, "request")
     if cfg is None:
         return 1
-    rec = request(queue.Store(), cfg, args.repo, out=print)
+    rec = request(queue.Store(), cfg, args.repo, out=print, again=args.again)
     return 0 if rec is not None and rec["state"] == queue.PENDING else 1
 
 

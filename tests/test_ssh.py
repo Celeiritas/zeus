@@ -10,7 +10,7 @@ import unittest
 from datetime import timedelta
 from unittest import mock
 
-from zeus import approve, commands, log, queue
+from zeus import approve, commands, deploy, log, queue
 from tests.test_approve import ApproveBase, IP, USER
 from tests.test_queue import NOW, ROOT
 
@@ -159,6 +159,18 @@ class SshTest(ApproveBase):
         self.assertIn("is not the one the page showed", self.out[0])
 
     # zeus deploy <repo>
+    def test_deploy_of_what_is_installed_asks_nothing_and_names_the_way_on(self):
+        sha, rec = self.pending()
+        self.store.write(dict(rec, state="deployed"))
+        self.out = []
+        with mock.patch.object(deploy, "installed", lambda store, repo, s: s == sha):
+            code = approve.deploy(self.store, self.cfg, "app", self.ssh(PHONE_IP), now=NOW, out=self.out.append,
+                                  confirm=lambda rec: self.fail("nothing to say yes to"))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.out, ["Nothing new: app 4.9.0 is already installed.",
+                                    "To install it once more: zeus request you/app --again, then zeus approve <id>."])
+        self.assertEqual((self.store.pending(queue.WAITING), self.janus_requests(), self.runs()), ([], [], []))
+
     def test_deploy_requests_and_approves_in_one_go(self):
         sha = self.remote.commit("4.9.0")
         self.out = []

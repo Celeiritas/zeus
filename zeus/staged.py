@@ -197,22 +197,30 @@ def request(store, cfg, key, version, sha, tests=None, now=None, out=None):
     out = out or (lambda s: None)
     repo = cfg.repos[key]
     store.make_folders()
-    deployed = (store.deployed(key) or {}).get("deployed") or {}
-    previous = deployed.get("sha") if isinstance(deployed.get("sha"), str) and queue.SHA.match(deployed["sha"]) else None
-    rec = _record(store.new_id(key.split("/")[-1], sha[:7], now), key, version, sha, tests, now, cfg, previous)
+    previous = ((store.deployed(key) or {}).get("deployed") or {}).get("sha")
+    rec = _record(None, key, version, sha, tests, now, cfg, previous)
 
-    def refuse(why):
-        rec["state"], rec["reason"] = "refused", why
-        store.write(rec)
+    def waits():
+        """The request that waits for this very pack, or None; call it with the store's lock held."""
+        queue.expire(store, now)
+        return next((r for r in store.pending(queue.WAITING)
+                     if r["repo"] == key and r["sha"] == sha and r.get("version") == version), None)
+
+    def refuse(why, **more):
+        rec.update(more, state="refused", reason=why)
+        with store.lock():                      # an id is free only while the lock is held
+            rec["id"] = store.new_id(key.split("/")[-1], sha[:7], now)
+            store.write(rec)
         out(queue.line(rec))
         return 1, rec
 
     if not repo.staged:
         return refuse("%s is not a staged-pack repository in repos.json; its deploys come from main through "
                       "`zeus request`. Nothing was read." % key)
-    for older in store.pending(queue.WAITING):
-        if older["repo"] == key and older["sha"] == sha and older.get("version") == version:
-            return refuse("already waiting as %s; nothing was read" % older["id"])
+    with store.lock():
+        twin = waits()
+    if twin:
+        return refuse("already waiting as %s; nothing was read" % twin["id"], repeat="waiting")
     try:
         pack, st, sumf = locate(repo, version, sha)
         checked_ns = time.time_ns()
@@ -247,15 +255,15 @@ def request(store, cfg, key, version, sha, tests=None, now=None, out=None):
     rec["files"], rec["rules_changed"] = changed, [p for p in paths if p in repo.rules]
     rec["pack"] = {"name": pack.name, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": got, "files": files,
                    "unpacked": unpacked, "checked_ns": checked_ns}
-    for older in store.pending(queue.WAITING):
-        if older["repo"] == key and older["id"] != rec["id"]:
-            older["state"] = "superseded"
-            older["superseded_by"] = {"id": rec["id"], "version": version, "sha": sha}
-            older["reason"] = "replaced by %s" % version
-            store.write(older)
-    store.write(rec)
+    with store.lock():                          # the same request may have come in while the pack was read
+        twin = waits()
+        if not twin:
+            rec["id"] = store.new_id(key.split("/")[-1], sha[:7], now)
+            rec = queue.place(store, fetch, rec, now)
+    if twin:
+        return refuse("already waiting as %s" % twin["id"], repeat="waiting")
     out(queue.line(rec))
-    return 0, rec
+    return 0 if rec["state"] == queue.PENDING else 1, rec
 
 
 # ---- the checks at the hold and before the install --------------------------------------------------------------------

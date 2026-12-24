@@ -1,17 +1,21 @@
 """zeus queue (docs/design.md §3, issue #3): request messages become records, Zeus checks main for himself against a
 local bare repository standing in for GitHub, a newer commit supersedes, a stale one expires, a repository outside the
 allowlist never triggers a fetch, and requests/ is empty after every run."""
+import http.server
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from zeus import config, queue
+from zeus import commands, config, deploy, queue
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "examples" / "repos.example.json"
@@ -21,6 +25,17 @@ NOW = datetime(2026, 10, 21, 9, 0, 12, tzinfo=timezone(timedelta(hours=-6)))
 
 def git(*args, cwd):
     return subprocess.run(["git", *GIT_ID, *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class Health(http.server.BaseHTTPRequestHandler):
+    """A program's health address: it answers what its server was given in `answer`."""
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(self.server.answer)
+
+    def log_message(self, *a):
+        pass
 
 
 class Remote:
@@ -210,8 +225,143 @@ class QueueTest(unittest.TestCase):
         self.message(sha)
         recs, out = self.run_queue()
         self.assertEqual(recs[0]["state"], "refused")
-        self.assertEqual(recs[0]["reason"], "already waiting as %s; nothing was fetched" % first["id"])
+        self.assertEqual(recs[0]["reason"], "already waiting as %s" % first["id"])
         self.assertEqual([r["id"] for r in self.store.pending()], [first["id"]])
+
+    def test_an_expired_request_does_not_stop_the_same_commit_from_asking_again(self):
+        sha = self.remote.commit("4.9.0")
+        self.message(sha)
+        first = self.run_queue()[0][0]
+        later = NOW + timedelta(hours=73)                      # nothing listed the queue since: the record still says pending
+        self.message(sha, seen=later)
+        rec = self.run_queue(now=later)[0][0]
+        self.assertEqual(rec["state"], "pending", rec.get("reason"))
+        self.assertEqual([r["id"] for r in self.store.pending()], [rec["id"]])
+        self.assertEqual(self.store.read(first["id"])["state"], "expired")
+
+    def test_the_same_commit_arriving_during_the_fetch_makes_one_card(self):
+        """Hermes's message and a Check main again in the same second: two cards, or one record written over the other,
+        would both be wrong."""
+        sha = self.remote.commit("4.9.0")
+        msg = json.loads(self.message(sha).read_text())
+        real, inner = queue.Fetch.run, []
+
+        def run(fetch):
+            if not inner:
+                inner.append(None)
+                inner[0] = queue.admit(self.store, self.cfg, dict(msg), NOW)
+            return real(fetch)
+        with mock.patch.object(queue.Fetch, "run", run):
+            rec = self.run_queue()[0][0]
+        self.assertEqual((inner[0]["state"], rec["state"]), ("pending", "refused"))
+        self.assertEqual(rec["reason"], "already waiting as " + inner[0]["id"])
+        self.assertNotEqual(rec["id"], inner[0]["id"])
+        self.assertEqual([r["id"] for r in self.store.pending()], [inner[0]["id"]])
+
+    # what is already installed
+    def live(self, sha, version, answer=None):
+        """Zeus deployed sha as version last, and the program's health address answers `answer` (nothing listens when None)."""
+        (self.data / "state").mkdir(parents=True, exist_ok=True)
+        (self.data / "state" / "you--app.json").write_text(json.dumps({"deployed": {"sha": sha, "version": version}}))
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Health)
+        srv.answer = json.dumps(answer).encode()
+        if answer is None:
+            srv.server_close()                                 # the port is closed again: the program does not answer
+        else:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+        self.cfg.repos["you/app"].health = {"http": "http://127.0.0.1:%d/api/health" % srv.server_port}
+
+    def test_the_commit_that_is_installed_and_runs_is_refused(self):
+        sha = self.remote.commit("4.9.0")
+        self.live(sha, "4.9.0", {"ok": True, "version": "4.9.0"})
+        for i in range(2):                                     # the same commit twice: neither one asks
+            self.message(sha)
+            rec = self.run_queue(now=NOW + timedelta(minutes=i))[0][0]
+            self.assertEqual((rec["state"], rec["reason"]), ("refused", "already installed"))
+        self.assertEqual(self.store.pending(queue.WAITING), [])
+        self.assertEqual(len(self.store.history()), 2)
+
+    def test_the_same_version_from_another_commit_still_asks(self):
+        old = self.remote.commit("4.9.0")
+        new = self.remote.commit("4.9.0")
+        self.live(old, "4.9.0", {"ok": True, "version": "4.9.0"})
+        self.message(new, previous=old)
+        self.assertEqual(self.run_queue()[0][0]["state"], "pending")
+
+    def test_zeus_still_asks_when_he_cannot_tell_what_runs(self):
+        sha = self.remote.commit("4.9.0")
+        self.message(sha)
+        for version, answer in (("4.9.0", {"ok": True, "version": "4.10.0"}),       # another version was installed by hand
+                                ("4.9.0", {"ok": True}), ("4.9.0", ["4.9.0"]), ("4.9.0", None), ("", {"version": ""})):
+            self.live(sha, version, answer)
+            self.assertFalse(deploy.installed(self.store, self.cfg.repos["you/app"], sha), (version, answer))
+        for broken in ({"deployed": "x"}, {"deployed": [1]}, [1], "x"):              # not a state file Zeus wrote
+            self.live(sha, "4.9.0", {"version": "4.9.0"})
+            (self.data / "state" / "you--app.json").write_text(json.dumps(broken))
+            self.assertFalse(deploy.installed(self.store, self.cfg.repos["you/app"], sha), broken)
+        self.cfg.repos["you/app"].health = {"exec": "zeus check-config"}             # says nothing about a version
+        self.assertFalse(deploy.installed(self.store, self.cfg.repos["you/app"], sha))
+        self.assertEqual(self.run_queue()[0][0]["state"], "pending")
+
+    def test_a_repeat_request_says_so_in_a_field(self):
+        sha = self.remote.commit("4.9.0")
+        self.message(sha)
+        self.assertNotIn("repeat", self.run_queue()[0][0])
+        self.message(sha)
+        self.assertEqual(self.run_queue(now=NOW + timedelta(minutes=1))[0][0]["repeat"], "waiting")
+        self.live(sha, "4.9.0", {"version": "4.9.0"})
+        self.message(sha)
+        self.assertEqual(self.run_queue(now=NOW + timedelta(hours=80))[0][0]["repeat"], "installed")
+        self.message(self.remote.commit("4.9.1", branch="feature/x"))
+        rec = self.run_queue(now=NOW + timedelta(hours=81))[0][0]
+        self.assertEqual((rec["state"], "repeat" in rec), ("refused", False), "a real refusal is not a repeat")
+
+    def raw_server(self, serve):
+        """A socket on 127.0.0.1 that hands each connection to serve(connection) after reading the request."""
+        srv = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(srv.close)
+
+        def loop():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                with c:
+                    try:
+                        c.recv(4096)
+                        serve(c)
+                    except OSError:
+                        pass
+        threading.Thread(target=loop, daemon=True).start()
+        return "http://127.0.0.1:%d/api/health" % srv.getsockname()[1]
+
+    def test_a_health_answer_has_one_time_limit_in_all(self):
+        def drip(c):                                           # never 5 s without a byte, never done
+            c.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+            for _ in range(40):
+                c.sendall(b" ")
+                time.sleep(0.1)
+            c.sendall(b'{"version": "4.9.0"}')
+        url = self.raw_server(drip)
+        t0 = time.monotonic()
+        with mock.patch.object(deploy, "HTTP_S", 0.5), self.assertRaises(OSError):
+            deploy.http_answer(url)
+        self.assertLess(time.monotonic() - t0, 2.0)
+        with mock.patch.object(deploy, "HTTP_S", 0.5):
+            self.assertIn("no whole answer in 0.5 s", deploy.health_once("http", url, "4.9.0"))
+
+    def test_a_health_redirect_is_not_followed(self):
+        """Another address must not supply the version: a redirect is not a 200, so Zeus asks and a deploy is not healthy."""
+        sha = self.remote.commit("4.9.0")
+        self.live(sha, "4.9.0", {"version": "4.9.0"})
+        there = self.cfg.repos["you/app"].health["http"]
+        here = self.raw_server(lambda c: c.sendall(("HTTP/1.0 302 Found\r\nLocation: %s\r\n\r\n" % there).encode()))
+        self.cfg.repos["you/app"].health = {"http": here}
+        self.assertFalse(deploy.installed(self.store, self.cfg.repos["you/app"], sha))
+        self.assertIn("302", deploy.health_once("http", here, "4.9.0"))
 
     # superseding and expiry
     def test_a_second_commit_supersedes_the_first(self):
@@ -229,6 +379,162 @@ class QueueTest(unittest.TestCase):
         self.assertTrue((self.store.done / (old["id"] + ".json")).is_file())
         self.assertFalse((self.store.queue / (old["id"] + ".json")).exists())
         self.assertEqual([r["id"] for r in self.store.pending()], [new["id"]])
+
+    def test_an_older_commit_never_replaces_a_newer_request(self):
+        """Messages are read by name, so by commit: the older one can come last. Only the newest commit asks."""
+        old, new = self.remote.commit("4.9.0"), self.remote.commit("4.10.0")
+        for i, state in enumerate(queue.WAITING):
+            now = NOW + timedelta(days=4 * i)
+            self.message(new, version="4.10.0", seen=now).rename(self.store.requests / "app-1.json")
+            newer = self.run_queue(now=now)[0][0]
+            self.store.write(dict(newer, state=state))
+            self.message(old, seen=now).rename(self.store.requests / "app-2.json")
+            rec = self.run_queue(now=now + timedelta(minutes=1))[0][0]
+            self.assertEqual((rec["state"], rec["reason"], rec["superseded_by"]["id"]), ("superseded", "replaced by 4.10.0", newer["id"]))
+            self.assertEqual([(r["id"], r["state"]) for r in self.store.pending(queue.WAITING)], [(newer["id"], state)])
+
+    def during_the_fetch(self, what):
+        """Run what() once, while the first admission fetches."""
+        real, done = queue.Fetch.run, []
+
+        def run(fetch):
+            if not done:
+                done.append(1)
+                what()
+            return real(fetch)
+        return mock.patch.object(queue.Fetch, "run", run)
+
+    def test_a_slow_fetch_of_an_older_commit_does_not_replace_the_newer_request(self):
+        old, new = self.remote.commit("4.9.0"), self.remote.commit("4.10.0")
+        msg = {"type": "deploy-request", "repo": "you/app", "sha": new, "version": "4.10.0", "seen": queue.stamp(NOW)}
+        self.message(old)
+        with self.during_the_fetch(lambda: queue.admit(self.store, self.cfg, msg, NOW)):
+            rec = self.run_queue()[0][0]
+        self.assertEqual((rec["sha"], rec["state"]), (old, "superseded"))
+        self.assertEqual([r["sha"] for r in self.store.pending()], [new])
+
+    def test_no_card_for_what_a_running_deploy_installs_or_replaces(self):
+        old, new = self.remote.commit("4.9.0"), self.remote.commit("4.9.1")
+        self.message(new, version="4.9.1")
+        card = self.run_queue()[0][0]
+        for state in queue.RUNNING:
+            self.store.write(dict(card, state=state, deploy={"run_started": queue.stamp(NOW)}))
+            self.message(new, version="4.9.1")
+            rec = self.run_queue(now=NOW + timedelta(seconds=30))[0][0]
+            self.assertEqual((rec["state"], rec["reason"], rec["repeat"]), ("refused", "already deploying as " + card["id"], "deploying"))
+            self.message(old)
+            rec = self.run_queue(now=NOW + timedelta(seconds=40))[0][0]
+            self.assertEqual((rec["state"], rec["reason"]), ("superseded", "replaced by 4.9.1"), "it would undo 4.9.1")
+            self.assertEqual(self.store.pending(queue.WAITING), [])
+        self.message(new, version="4.9.1")                     # nobody holds the lock any more: that run was cut off
+        self.assertEqual(self.run_queue(now=NOW + timedelta(hours=1))[0][0]["state"], "pending")
+
+    def test_a_dead_yes_never_hides_a_request(self):
+        """The yes was given and the server went down before the deploy began. While another repository deploys later, the
+        shared lock is held, but not by this run."""
+        self.message(self.remote.commit("4.9.0"))
+        card = self.run_queue()[0][0]
+        for state in queue.RUNNING:
+            self.store.write(dict(card, state=state, approval={"at": queue.stamp(NOW)}, deploy={"run_started": queue.stamp(NOW)}))
+            self.message(card["sha"])
+            with queue.Lock(self.data / "lock"):
+                rec = self.run_queue(now=NOW + timedelta(hours=1))[0][0]
+            self.assertEqual(rec["state"], "pending", state)
+            self.store.advance(dict(rec, state="declined"))
+            self.message(card["sha"])
+            with queue.Lock(self.store.run_lock(card["id"])):          # this run lives, however long it waits or takes
+                rec = self.run_queue(now=NOW + timedelta(hours=1))[0][0]
+            self.assertEqual((rec["state"], rec["repeat"]), ("refused", "deploying"), state)
+
+    def test_an_ended_record_wins_over_what_a_kill_left_behind(self):
+        """write() puts the new file down and then takes the old one away; a kill in between leaves both."""
+        sha = self.remote.commit("4.9.0")
+        for before, after in (("pending", "declined"), ("deploying", "deployed")):
+            self.message(sha)
+            rec = self.run_queue()[0][0]
+            old = self.store.write(dict(rec, state=before))
+            with mock.patch.object(Path, "unlink", side_effect=SystemExit("killed")), self.assertRaises(SystemExit):
+                self.store.write(dict(rec, state=after))
+            self.assertEqual(json.loads((self.store.queue / (rec["id"] + ".json")).read_text())["state"], before, "both are there")
+            self.assertEqual(self.store.read(rec["id"])["state"], after)
+            self.assertEqual((self.store.pending(queue.WAITING + queue.RUNNING), self.store.runs(NOW)), ([], ([], [])))
+            with self.assertRaises(queue.Moved):
+                self.store.advance(dict(old, state="approved" if before == "pending" else "failed"))
+            for folder in (self.store.queue, self.store.done):
+                (folder / (rec["id"] + ".json")).unlink()
+
+    def test_a_newer_commit_still_asks_during_a_deploy(self):
+        self.message(self.remote.commit("4.9.0"))
+        card = self.run_queue()[0][0]
+        self.store.write(dict(card, state="deploying", deploy={"run_started": queue.stamp(NOW)}))
+        self.message(self.remote.commit("4.9.1"), version="4.9.1")
+        self.assertEqual(self.run_queue(now=NOW + timedelta(seconds=30))[0][0]["state"], "pending")
+        self.assertEqual(self.store.read(card["id"])["state"], "deploying")
+
+    def test_a_message_that_cannot_be_kept_does_not_stop_the_ones_behind_it(self):
+        sha = self.remote.commit("4.9.0")
+        self.message(sha).rename(self.store.requests / "app-9.json")
+        self.message(sha, seen=None).rename(self.store.requests / "app-1.json")
+        for name, change in (("app-1.json", {"seen": "9999-12-31T23:00:00+00:00"}), ("app-2.json", {"subject": "\ud800"})):
+            msg = json.loads((self.store.requests / "app-9.json").read_text())
+            (self.store.requests / name).write_text(json.dumps(dict(msg, **change)))
+        (self.store.requests / "app-3.json").write_text("[" * 60000)
+        recs, out = self.run_queue()
+        self.assertEqual([r["state"] for r in recs], ["refused", "refused", "refused", "pending"])
+        self.assertIn("app-1.json: it cannot be kept as a record", recs[0]["reason"])
+
+    def test_no_shape_of_a_message_stops_the_queue_or_status(self):
+        sha = self.remote.commit("4.9.0")
+        good = json.loads(self.message(sha).read_text())
+        (self.store.requests / ("app-%s.json" % sha[:7])).unlink()
+        odd = [dict(good, **{k: v}) for k in good for v in (5, None, [1], {"a": 1}, "x" * 300, True) if k != "type"]
+        odd += [dict(good, repo="you/" + "a" * 300), dict(good, sha=["a" * 40]), dict(good, changelog=["ok", 5])]
+        for i, msg in enumerate(odd):
+            (self.store.requests / ("app-%03d.json" % i)).write_text(json.dumps(msg))
+        (self.store.requests / ("n" * (240 if os.name != "nt" else 60) + ".json")).write_text("{}")
+        (self.store.requests / "zz.json").write_text(json.dumps(good))
+        with mock.patch.object(queue.Fetch, "run", lambda f: setattr(f, "error", "no fetch in this test")):
+            recs, out = self.run_queue()
+        self.assertEqual(len(recs), len(odd) + 2)
+        self.assertEqual({r["state"] for r in recs}, {"refused"})
+        for r in recs:
+            self.assertLess(len(r["id"]), 100)
+            for k in ("repo", "sha", "previous"):
+                self.assertIsInstance(r[k], (str, type(None)), k)
+            self.assertTrue(all(isinstance(l, str) for l in r["changelog"]) and all(isinstance(r[k], str) for k in ("subject", "version", "checks")))
+        self.store.write(dict(recs[0], id="20261021-100000-app-old", sha=5, version=[1], repo=7))      # kept by an older Zeus
+        self.assertIn("refused", commands.text(commands.status(self.store, self.cfg, now=NOW)))
+
+    def test_an_error_on_one_message_leaves_the_next_ones_their_turn(self):
+        sha = self.remote.commit("4.9.0")
+        self.message(sha).rename(self.store.requests / "app-1.json")
+        self.message(sha).rename(self.store.requests / "app-2.json")
+        real, seen = queue.one, []
+
+        def one(store, cfg, path, *a):
+            seen.append(path.name)
+            if path.name == "app-1.json":
+                raise KeyError("anything")
+            return real(store, cfg, path, *a)
+        with mock.patch.object(queue, "one", one):
+            recs, out = self.run_queue()
+        self.assertEqual([r["state"] for r in recs], ["refused", "pending"])
+        self.assertIn("app-1.json", recs[0]["reason"])
+
+    def test_a_request_only_moves_along_the_table(self):
+        self.message(self.remote.commit("4.9.0"))
+        rec = self.run_queue()[0][0]
+        for now, to, allowed in (("pending", "approved", True), ("held", "declined", True), ("held", "pending", True),
+                                 ("approved", "declined", True), ("deploying", "declined", False), ("pending", "deploying", False), ("approved", "approved", False), ("approved", "superseded", False),
+                                 ("deploying", "failed", True), ("deploying", "pending", False), ("declined", "approved", False),
+                                 ("superseded", "pending", False), ("failed", "approved", False)):
+            self.store.write(dict(rec, state=now))
+            if allowed:
+                self.store.advance(dict(rec, state=to))
+            else:
+                with self.assertRaises(queue.Moved):
+                    self.store.advance(dict(rec, state=to))
+            self.assertEqual(self.store.read(rec["id"])["state"], to if allowed else now, (now, to))
 
     def test_a_refused_newer_commit_does_not_supersede(self):
         first = self.remote.commit("4.9.0")

@@ -4,6 +4,7 @@ and moves records the way Zeus would, so the page has something real to show. It
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 D = Path(os.environ["ZEUS_DATA"])
@@ -20,6 +21,9 @@ def move(rid, **change):
     src = D / "queue" / (rid + ".json")
     rec = json.loads(src.read_text(encoding="utf-8"))
     rec.update(change)
+    if rec["state"] in ("approved", "deploying"):       # as zeus/queue.py Store.write(): a running one stays in queue/
+        src.write_text(json.dumps(rec), encoding="utf-8")
+        return rec
     (D / "queue" / ".done" / (rid + ".json")).write_text(json.dumps(rec), encoding="utf-8")
     src.unlink()
     return rec
@@ -29,7 +33,8 @@ cmd = args[0] if args else ""
 if cmd == "approve":
     if not opt("--user"):
         sys.exit("zeus approve: no identity to check: open the Throne through tailscale serve.")
-    rec = move(args[1], state="deploying", deploy={"started": True, "unit": "zeus-deploy-" + args[1]})
+    rec = move(args[1], state="deploying", deploy={"started": True, "unit": "zeus-deploy-" + args[1],
+                                                       "run_started": datetime.now(timezone.utc).isoformat()})
     (D / "log" / ("deploy-%s.log" % args[1])).write_text(
         "zeus: t deploying %s %s\nzeus: t checked out %s (detached)\nzeus: t running scripts/deploy.sh --no-pull\nbuilding the package\n"
         % (rec["repo"], rec["version"], rec["sha"][:7]), encoding="utf-8")

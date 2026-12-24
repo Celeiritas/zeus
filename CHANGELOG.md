@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.8.3 – 2026-12-24
+Zeus asks only for real decisions. The hold, "one yes for one exact commit" and the allowlist are as they were.
+- **No yes for what is already installed.** A request for the commit Zeus deployed last, while the program's health address answers with that version, is recorded as `refused` with the reason `already installed`: no card, no "needs you" on Home. In any doubt he still asks: the same version from another commit, a program that does not answer or runs another version, a repository without a `health.http` address.
+- **Install 4.36.0 again.** `zeus request <repo> --again`, and a button under Deployed now, ask for the commit Zeus deployed last once more. It waits for a yes like any other request, and never replaces one that waits already.
+- **`zeus deploy <repo>` over ssh** no longer installs the same commit once more: it says that it is already installed, names `zeus request <repo> --again`, and exits 1.
+- **One heading, Needs your yes,** for questions and installs, with one empty sentence, "Nothing needs your yes.", also on Home. Before, the page could say "Nothing is waiting for you" right above a deploy that waited.
+- **Repeat requests** (already installed, already waiting) are folded at the end of History and no longer count as failed.
+- **A running deploy says which version would come back** if it fails after the install, or that there is none.
+- **Check main again** answers "Nothing new: argus-ui 4.36.0 is already installed." when there is nothing to do, and an expired request no longer stands in its way.
+- **Fixes from the outside review** (same version, before merge):
+  - **One decision under one lock.** Whether a request may ask is decided in one place (`refusal()` in `zeus/queue.py`), before the fetch and once more with the write. An expired request never swallows the new one for the same commit, a request that arrives while `--again` fetches is never replaced by the older commit, and two requests for one commit in the same second make one card.
+  - **`--again` waits for a running deploy** of that repository, instead of making a card that would put the older commit back.
+  - **A failed "Install again" puts the version before it back** (`state.previous`), and the card says so before the hold. It used to put nothing back and say that there was nothing.
+  - **A running deploy shows on the Throne and in `zeus status`.** Both looked for it in the wrong folder. While it runs there is no Roll back and no Install again. A deploy that a reboot cut off, or that never started, shows as failed in the history instead.
+  - **"Already installed" is never said in doubt:** a deploy that was cut off, or failed and could not be put back, leaves a note in `state/`, and until a deploy ends well Zeus asks.
+  - **A health check has 5 seconds in all** and follows no redirect. One slow program could hold up every request.
+  - **Repeat requests are counted apart** and no longer push real history off the page or out of `zeus status`. They carry a field, `repeat`; nothing goes by the words of the reason any more.
+  - **A broken state file** no longer stops `zeus request` or a deploy: its shape is checked in one place, and what is broken counts as not there.
+- **Fixes from the second outside review** (same version, before merge). The first three were in every version before this one too.
+  - **One table says how a request may change** (`NEXT` in `zeus/queue.py`), and every change is checked against the record on disk, under one lock.
+  - **An older commit never replaces a newer request,** whatever order they arrive in, also for staged packs.
+  - **A request that is held** (Janus could not answer) counts as needing the owner's yes: `zeus status` lists it, Home counts it, and it can be declined.
+  - **A yes counts only for a request that still waits when Janus has answered.** A commit that was declined or replaced meanwhile is not deployed, two approvals at once start one deploy, and a yes is no longer lost to a newer request.
+  - **No needless card during a deploy** for the commit it installs, or for an older one that would undo it.
+  - **A deploy that was cut off** is closed by the next deploy of any repository, and a clock that was set back does not make it look alive.
+  - **The Throne offers no Roll back** to an entry of the state file that Zeus would not use.
+  - **One message that no record can hold** is refused and no longer blocks the ones behind it.
+- **Fixes from the third outside review** (same version, before merge). What can wait is in `docs/open-points.md`.
+  - **A no wins until the deploy begins.** An approved request that still waits for another deploy can be declined; it then ends quietly.
+  - **Each deploy has a sign of life of its own** (`runs/<id>.lock`). A yes whose deploy never began no longer looks alive because another repository deploys, so it never hides a new request.
+  - **No message can stop the queue,** whatever is in it, and no refused record can stop `zeus status`.
+  - **A kill between two writes changes no answer:** a request that ended stays ended, and a finished deploy is not called cut off.
+  - **A yes is in the record before it is in the signed log,** so a kill in between shows as a failed request instead of a signed yes nobody sees. A no is written the same way, so a signed no is never installed; `zeus verify-log` names a no whose line is missing.
+  - **A rollback takes its id, its record and its signed line in one step,** so two in one second are two records.
+
 ## 0.8.2 – 2026-11-12
 zeus-root's runner and reach check (Z2b, zeus-root 0.1.2). Still nothing is installed and nothing runs on a server; Zeus itself is unchanged.
 - **The runner** (`root/zeus_root/runner.py`, `zeus-root run`): one start takes up to 50 inbox entries, puts back first any wait whose deadline passed without a tick, quarantines leftovers of a crashed start (spending their nonce), and answers each record in the order of design §16.4 step 6: the strict parse, the assertion, the pause, Serve's mapping, the limits, at most one script per start, a running game, the script's hash. It runs the script with hold-or-undo-once (contract §8d): a non-zero exit before `ZEUS_STAGE=change` is stopped; after it the undo runs once with its own 120 s; an entry without an undo says the service did not come back. A script past its limit is killed with its whole process group. Every refusal is one log line with its reason and class and a `refused` result written after its nonce is spent; which ones buzz is contract §8f (only the cause: the third counted refusal in an hour writes `pause` instead of its own line, a flood writes `flood` once).
