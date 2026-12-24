@@ -14,7 +14,7 @@ const tries = core.tries(storageOrThrower()), myKeys = core.keyList(storageOrThr
 let list = null;                                          // { sha, actions: Map }
 let view = 0;                                             // goes up with every screen: a timer of an older one stops
 let dead = false;
-let handed = false;                                       // a signed try is on its way or running: the page stays with it
+let handed = 0;                                           // how many signed tries are on their way or followed: the page stays with them
 
 function storageOrThrower() {
   try { return window.localStorage; } catch {
@@ -124,17 +124,19 @@ async function approve(action, params) {
   const r = c.response, body = { nonce: answer.nonce, credentialId: core.b64u(c.rawId), clientDataJSON: core.b64u(r.clientDataJSON),
     authenticatorData: core.b64u(r.authenticatorData), signature: core.b64u(r.signature),
     userHandle: r.userHandle && r.userHandle.byteLength ? core.b64u(r.userHandle) : null };
-  handed = true;
+  handed++;
   let maybe = false;       // it may have arrived although no good answer came back; Chrome resends by itself, so also at the first "busy"
-  for (let i = 0; ; i++) {
-    try { await call("finish", body); return run; } catch (e) {         // the same try again: the gate knows it
-      maybe ||= !(e instanceof Refused) || e.status === 429 || e.status >= 500;
-      if (!maybe) { handed = false; throw e; }
-      if (i >= 4) return run;                                          // watch for its result
-      say("The server does not answer. Trying again…");
-      await sleep(1000);
+  try {
+    for (let i = 0; ; i++) {
+      try { await call("finish", body); return run; } catch (e) {       // the same try again: the gate knows it
+        maybe ||= !(e instanceof Refused) || e.status === 429 || e.status >= 500;
+        if (!maybe) throw e;
+        if (i >= 4) return run;                                        // watch for its result
+        say("The server does not answer. Trying again…");
+        await sleep(1000);
+      }
     }
-  }
+  } finally { handed--; }
 }
 
 /** The state of one run. An answer about another run counts as none. */
@@ -171,13 +173,6 @@ async function open() {
     try { waiting = await call("result", {}); } catch (e) { if (e instanceof Silent) throw e; refused = e; }
     if (view !== from) return;                             // another screen came first: this answer is late
     if (waiting && waiting.run && tries.nonceOf(waiting.run)) return follow(waiting.run, waiting);
-    try { window_ = await call("enrol", {}); } catch (e) { if (e instanceof Silent) throw e; }
-    if (view !== from) return;
-    if (window_) return setup(window_);
-    const words = five.get(now());                         // a registration the PC may still be asking about
-    if (words && (refused || !WANTED) && !(waiting && waiting.run)) return compare(words);
-    if (refused) throw refused;
-    if (waiting.run) return follow(waiting.run, waiting);
     const mine = tries.latest(now(), 900);                 // handed over a moment ago, and root is still at it
     if (mine) {
       let res = null;
@@ -185,6 +180,13 @@ async function open() {
       if (view !== from) return;
       if (res && !ENDS[res.state]) return follow(mine.run, res);
     }
+    try { window_ = await call("enrol", {}); } catch (e) { if (e instanceof Silent) throw e; }
+    if (view !== from) return;
+    if (window_) return setup(window_);
+    const words = five.get(now());                         // a registration the PC may still be asking about; 403: no owner yet
+    if (words && (refused ? refused.status === 403 : !WANTED && !waiting.run)) return compare(words);
+    if (refused) throw refused;
+    if (waiting.run) return follow(waiting.run, waiting);
     if (WANTED && !opened) {
       opened = true;
       if (list.actions.has(WANTED)) return ask(list.actions.get(WANTED));
@@ -216,7 +218,9 @@ async function home() {
   const of = (kind) => [...list.actions.values()].filter((a) => a.kind === kind);
   const item = (a) => h("li", {}, button(a.title, () => ask(a), "", a.icon));
   const history = Array.isArray(lines) ? lines.filter((x, _, all) => !(ofUndo(x) && all.some((y) => PUT_BACK[y.reach] && y.run === "r" + x.run.slice(1)))) : [];
-  const me = show("Zeus", h("p", { class: "quiet" }, "Nothing is waiting for you. Choose something below; you confirm it with your fingerprint."),
+  const last = history.filter((x) => x.outcome !== "refused").at(-1), bad = last && last.reach === "undo-failed";
+  const me = show("Zeus", bad && h("p", { class: "state small bad" }, icon("cross"), h("span", { class: "word" }, (last.title || "The last change") + ": could not be put back. Look at it at the PC.")),
+    h("p", { class: "quiet" }, (bad || quiet || left ? "" : "Nothing is waiting for you. ") + "Choose something below; you confirm it with your fingerprint."),
     h("h2", {}, "Change something"), h("ul", {}, [...of("change"), ...of("put-back")].map(item)),
     h("h2", {}, "Check"), h("ul", {}, of("check").map(item), h("li", {}, button("Check the keys of this phone", checkKeys, "", "key"))),
     h("h2", {}, "Last runs"),
@@ -312,12 +316,12 @@ async function follow(run, first) {
   const nonce = tries.nonceOf(run), mine = tries.actionOf(run);
   const actionOf = (res) => list.actions.get(mine || (res && res.action));
   const head = stateHead("wait", "clock", "Working…"), steps = h("ol", {});
-  const what = h("p", {}, titleOf(mine)), text = h("p", { class: "note" }, "Handed over to root.");
+  const what = h("p", {}, titleOf(mine)), text = h("p", { class: "note" }, "Sent to the server.");
   const me = show(head, what, text, steps);
   const on = () => view === me && !dead;
   let res = first, heard = performance.now(), quiet = null, lock = null;
   const began = heard;
-  handed = true;
+  handed++;
   const set = (word, sentence) => {
     head.querySelector(".word").textContent = word;
     text.textContent = sentence;
@@ -342,12 +346,12 @@ async function follow(run, first) {
     if (res) steps.replaceChildren(...(res.steps || []).map(([n, of, s]) => h("li", { class: "quiet" }, n + " of " + of + ": " + s)));
     if (state === "waiting") {
       set("Your phone still has to check in", nonce ? "One moment: this page does it by itself."
-        : "This browser did not start this change, so it cannot check in. It is put back " + back + ".");
+        : "This change will be undone " + back + ". To keep it, open Zeus in the browser you started it from.");
       if (!nonce) leave(() => { left = run; home(); });
-    } else if (!state && performance.now() - began > 40000) {
-      set("Root has not answered yet", "It may be busy. Look at the last runs before you try again.");
+    } else if (performance.now() - began > 40000) {        // also when it is said to run: root may have died in the middle
+      set("No result from the server yet", "It may still run. Wait a minute, then look at the last runs before you try again.");
       leave();
-    } else set("Working…", state === "running" ? "Root is doing it now." : "Handed over to root.");
+    } else set("Working…", state === "running" ? "The server is doing it now." : "Sent to the server.");
   };
   try {
     while (on()) {
@@ -367,12 +371,20 @@ async function follow(run, first) {
         quiet = e;                                         // busy, or cut off: a run is not over because one answer is missing
       }
     }
-  } catch (e) { if (on()) failed(e); } finally { handed = false; if (lock) lock.release().catch(() => {}); }
+  } catch (e) { if (on()) failed(e); } finally { handed--; if (lock) lock.release().catch(() => {}); }
+}
+
+/** What the owner can do about it, when root's sentence does not say it. */
+function nextStep(res, a) {
+  if (res.state !== "failed") return null;
+  if (res.undo_ok) return "The setting is as it was before.";
+  return a && a.undo ? "Look at it at the PC before you try anything else." : "Try it once more. If it fails again, look at it at the PC.";
 }
 
 function finished(res, a) {
+  if (res.state === "done") five.drop();                   // the phone is registered, that is proven now
   const [kind, ic, word] = ENDS[res.state], undo = a && a.undo && list.actions.get(a.undo);
-  show(stateHead(kind, ic, word), a && !(res.sentence || "").includes(a.title) && h("p", {}, a.title), res.sentence && h("p", {}, res.sentence),
+  show(stateHead(kind, ic, word), a && !(res.sentence || "").includes(a.title) && h("p", {}, a.title), res.sentence && h("p", {}, res.sentence), nextStep(res, a) && h("p", {}, nextStep(res, a)),
     res.state === "done" && a && a.can_cut_you_off && h("p", { class: "quiet" }, "The server still answers this phone."),
     res.steps && res.steps.length ? h("ol", {}, res.steps.map(([n, of, s]) => h("li", { class: "quiet" }, n + " of " + of + ": " + s))) : null,
     res.state === "done" && undo ? button(undo.button, () => ask(undo), "", undo.icon) : null, homeButton());
@@ -400,8 +412,7 @@ function checkKeys() {
         if (works) five.drop();
         status.className = "state small " + (works ? "ok" : "bad");
         status.replaceChildren(icon(works ? "check" : "cross"), h("span", { class: "word" }, works ? "Works" : res.sentence || "Root has not answered."));
-        handed = false;
-      } catch (e) { handed = false; status.textContent = e instanceof Silent ? "The server does not answer." : e.message; }
+      } catch (e) { status.textContent = e instanceof Silent ? "The server does not answer." : e.message; }
       b.setAttribute("aria-disabled", "false");
       say(a.title + ": " + status.textContent);
     }, "", "key");

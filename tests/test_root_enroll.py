@@ -211,6 +211,14 @@ class SittingTest(EnrollCase):
                 self.assertEqual((len(self.desk.asked), len(self.desk.answers)), (5, 1))       # three tries, no fourth
                 self.nothing_written()
 
+    def test_a_device_named_after_the_words(self):
+        """A gate can pick which device it names; the name of one that somebody made for this would show the words."""
+        tailnet(self.ctx, {PHONE_IP: whois(name="tornado-gorilla-cactus")})
+        with mock.patch.object(words, "check_words", return_value=["walrus", "tornado", "gorilla", "cactus", "pistol"]):
+            self.assertIn("somebody is tampering", self.sitting(self.submit()))
+        self.assertNotIn("tornado", self.desk.text)
+        self.nothing_written()
+
     def test_a_slip_can_be_typed_again(self):
         self.assertEqual(self.sitting(self.submit(), answers=(
             "", "yes", "", "yes", lambda: self.phone_words()[0], lambda: self.typed() + " abandon",       # none of these is a try

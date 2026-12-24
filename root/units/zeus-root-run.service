@@ -19,5 +19,8 @@ ProtectSystem=true
 ReadWritePaths=-/var/lib/zeus-root -/var/log/zeus-root -/run/zeus-root
 UMask=0022
 KillMode=control-group
+# When root's program dies, its script dies with it, at once: a script that ignored SIGTERM could still change something
+# after the put-back that follows.
+KillSignal=SIGKILL
 # The sum of what one start may wait for, with three put-backs (tests/test_root_units.py adds it up).
 TimeoutStartSec=900

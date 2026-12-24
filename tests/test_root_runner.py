@@ -467,7 +467,7 @@ class RefuseTest(RunnerCase):
         self.put(rec)
         self.start()
         res, _ = self.refused(rec, "paused")
-        self.assertEqual(res["sentence"], "Root changes are paused for now. Nothing ran.")
+        self.assertEqual(res["sentence"], "Changes are paused for now. Nothing ran. To end the pause, run at the PC: sudo zeus-root resume")
         self.assertEqual((self.attention(), self.ran()), ([], []))
 
     def test_serve_reasons_refused_with_one_buzz(self):

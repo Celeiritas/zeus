@@ -342,7 +342,7 @@ test("closing the ports: the check-in, then the undo", async () => {
   await root("root", { on: false });
   await confirm("#close-media-lan");
   await shows("Working");
-  assert.match(await page.locator("main").innerText(), new RegExp(CLOSE + "[^]*Handed over"));
+  assert.match(await page.locator("main").innerText(), new RegExp(CLOSE + "[^]*Sent to the server"));
   await screen("working");
   await root("root", { on: true });
   await shows("Done");
@@ -383,7 +383,7 @@ test("no sign from the phone: put back", async () => {
   await page.waitForTimeout(300);
   await open();
   await shows("still has to check in");
-  assert.match(await page.locator("main").innerText(), /did not start this change.*put back at/s);
+  assert.match(await page.locator("main").innerText(), /will be undone at \d.*the browser you started it from/s);
   await screen("waiting");
   await root("forward", { seconds: 601 });
   await shows("Put back");
@@ -399,7 +399,7 @@ test("refused, stopped, failed", async () => {
   await root("pause", { on: true });
   await confirm("#restart-bluetooth");
   await shows("Refused");
-  assert.match(await page.locator("main").innerText(), /paused for now. Nothing ran/);
+  assert.match(await page.locator("main").innerText(), /paused for now. Nothing ran.*zeus-root resume/);
   await screen("refused");
   await root("pause", { on: false });
   await root("script", { action: "restart-bluetooth", body: "exit 2" });
@@ -572,7 +572,7 @@ test("a lost answer to finish: the page follows the run and never offers it agai
 test("cut off while it runs and while it waits: the page says so, with the time", async () => {
   await script("echo ZEUS_STAGE=change; sleep 7");
   await confirm("#close-media-lan");
-  await says(/Root is doing it now/);
+  await says(/The server is doing it now/);
   down = true;
   await shows("The server does not answer");
   await says(/put back by itself after 10 minutes/);
@@ -667,13 +667,49 @@ test("a waiting run comes before a registration, and before the list", async () 
   await confirm("#close-media-lan");
   await shows("Working");
   await page.evaluate(() => { const real = performance.now.bind(performance); performance.now = () => real() + 41000; });
-  await shows("Root has not answered yet");
+  await shows("No result from the server yet");
   await screen("unanswered");
   await press("Back to the list");
   await shows("Zeus");
   await root("root", { on: true });
   await shows("Done", 12000);
   assert.equal((await lastLine()).reach, "kept");
+});
+
+test("a run under way comes before saved words and before a registration", async () => {
+  await script("echo ZEUS_STAGE=change; sleep 3");
+  const keep = () => page.evaluate(() => localStorage.setItem("zeus-root/words", JSON.stringify({ words: ["kit", "pepper", "cream", "admit", "render"], t: Date.now() / 1000 })));
+  for (const window_ of [false, true]) {
+    await confirm("#close-media-lan");
+    await says(/The server is doing it now/);
+    if (!window_) await keep();
+    tamper = (name) => (window_ && name === "enrol" ? { status: 200, body: { sitting: "A".repeat(43), rpId: "h.example", algs: [-7], actions: [] } } : undefined);
+    await open();
+    await shows("Done", 9000);
+    assert.equal((await lastLine()).reach, "kept");
+    assert.equal(await page.evaluate(() => localStorage.getItem("zeus-root/words")), null, "a run that ended well proves the registration");
+    tamper = null;
+  }
+  await script(plain.body);
+  await keep();                                            // a busy gate is said, not hidden behind the words
+  tamper = (name) => (name === "result" ? busy : undefined);
+  await open();
+  await shows("Refused");
+  tamper = null;
+  await open();
+  await shows("Finish at the PC");
+  await page.evaluate(() => localStorage.removeItem("zeus-root/words"));
+});
+
+test("a run that never gets an end does not hold the page", async () => {
+  tamper = (name, data) => (name === "result" && JSON.parse(data).run ? JSON.stringify({ ...JSON.parse(data), state: "running" }) : undefined);
+  await confirm("#restart-bluetooth");
+  await says(/The server is doing it now/);
+  assert.equal(await page.getByRole("button").count(), 0);
+  await page.evaluate(() => { const real = performance.now.bind(performance); performance.now = () => real() + 41000; });
+  await shows("No result from the server yet");
+  await press("Back to the list");
+  await shows("Zeus");
 });
 
 test("a put-back that failed is not called done", async () => {
@@ -691,6 +727,8 @@ test("a put-back that failed is not called done", async () => {
   await open();
   await page.locator(".run", { hasText: "Could not be put back" }).first().waitFor();
   assert.ok(!(await text()).includes("A put-back"), "one row for one change");
+  assert.match(await text(), /could not be put back. Look at it at the PC/);
+  assert.ok(!(await text()).includes("Nothing is waiting"));
   await screen("home-put-back-failed");
   await script("echo ZEUS_STAGE=change", "open-media-lan");
 });

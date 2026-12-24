@@ -293,6 +293,10 @@ def _sitting(ctx, wanted, say):
 
 
 def _confirm(ctx, got, sitting, loaded, say):
+    check = words.check_words(sitting, got.rows)
+    if sum(w in (got.node + " " + got.login).lower() for w in check) >= 3:       # Tailscale's words, but somebody chose the name
+        raise NoSitting("the name of that device repeats the secret words of this registration, so somebody is tampering. "
+                        "Stop until you know which device it is")
     where = {k.claim for k in got.keys}
     many = "%d key%s" % (len(got.keys), "" if len(got.keys) == 1 else "s")
     say("\nThe phone sent %s:\n  device   %s (%s)\n  login    %s\n  keys for %s\n  saved    %s (the phone "
@@ -303,13 +307,13 @@ def _confirm(ctx, got, sitting, loaded, say):
             else "some in the password manager, some on the phone only"))
     if not _yes(ctx, "Is this your phone, your login and %s %s?" % ("this" if len(got.keys) == 1 else "these", many)):
         raise NoSitting("you did not say yes")
-    check = words.check_words(sitting, got.rows)
     if not _typed(ctx, check, say):
         raise NoSitting("the words did not match three times. Mistyped? Then run `zeus-root enroll` again. Typed exactly what "
                         "the phone shows? Then a key was changed on its way: stop until you know why")
     _write(ctx, got, " ".join(check), loaded)
     old = [k for k in loaded.keys.values() if k.revoked is None and k.action in {g.action for g in got.keys}]
-    say("Registered, with the name %s. Now run the Self-test on the phone, and its check of every key." % plain(got.label, 40))
+    say("Registered, with the name %s. Now run the Self-test on the phone, and its check of every key. "
+        "Then add the page to the home screen: Chrome's menu, Add to Home screen." % plain(got.label, 40))
     if old:
         say("Older keys for the same actions still work: %s. `zeus-root keys` lists them, `zeus-root revoke <key>` ends "
             "one." % ", ".join(k.ref for k in old))
