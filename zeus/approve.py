@@ -162,6 +162,15 @@ def approve(store, cfg, rid, sha, user, ip, now=None, via="elaia", out=None, con
             return False
         return True
 
+    def too_old():
+        """True, and said, when something newer than this request runs by now: older commits go through Roll back only."""
+        from zeus import deploy                 # deploy imports this module
+        live = deploy.newer_live(store, cfg.repos[rec["repo"]], fetch, rec)
+        if live and advance("refused", "%s is older than what runs now (%s); nothing was installed"
+                            % (rec["version"] or sha[:7], live)):
+            out("zeus approve: " + rec["reason"])
+        return bool(live)
+
     if rec is None:
         out("zeus approve: no request %s." % rid)
         return 1
@@ -191,6 +200,8 @@ def approve(store, cfg, rid, sha, user, ip, now=None, via="elaia", out=None, con
         if advance("refused", "%s changed kind in repos.json since this request; a new request is needed" % rec["repo"]):
             out("zeus approve: " + rec["reason"])
         return 1
+    if too_old():
+        return 1
     if repo.staged:                 # design §15.4: the pack is still exactly the one the request recorded
         try:
             staged.verify(rec, repo)
@@ -215,6 +226,8 @@ def approve(store, cfg, rid, sha, user, ip, now=None, via="elaia", out=None, con
         alert.raise_("zeus-approve", "alert", "%s %s: Janus could not verify the approval (%s); the request is held"
                     % (rec["repo"].split("/")[-1], rec["version"] or sha[:7], "; ".join(janus.reasons)), now)
         out("zeus approve: held, Janus failed: " + "; ".join(janus.reasons))
+        return 1
+    if too_old():                   # once more: the typed yes and Janus took their time
         return 1
     by = {"user": user or janus.user, "ip": ip, "via": via}
     if janus.node:
