@@ -190,9 +190,6 @@ class SittingTest(EnrollCase):
             self.assertIn(text, self.desk.text)
         self.assertIn("these %d keys" % len(self.actions), self.desk.asked[1])
         self.assertIn("Type the five words the phone shows", self.desk.asked[2])
-        shown = " ".join((self.desk.text + " ".join(self.desk.asked)).split())
-        for two in zip(self.phone_words(), self.phone_words()[1:]):   # else they could be copied without a look at the phone
-            self.assertNotIn(" ".join(two), shown)
         self.assertIn("(nTEST1CNTRL)", self.desk.text)
 
     def test_only_a_typed_yes_counts(self):
@@ -205,18 +202,45 @@ class SittingTest(EnrollCase):
     def test_the_words_are_typed_never_waved_through(self):
         def swapped():
             w = self.phone_words()
-            return " ".join([w[1], w[0]] + w[2:])
-        for wrong in ("yes", "", swapped, lambda: " ".join(self.phone_words()[:4]), lambda: self.typed() + " abandon"):
+            i = next(i for i in range(4) if w[i] != w[i + 1])
+            return " ".join(w[:i] + [w[i + 1], w[i]] + w[i + 2:])
+        for wrong in ("abandon ability able about above", swapped):
             with self.subTest(wrong=wrong):
                 self.setUp()
-                self.assertIn("did not match", self.sitting(self.submit(), answers=("", "yes", wrong, wrong, wrong, self.typed)))
+                self.assertIn("did not match three times", self.sitting(self.submit(), answers=("", "yes", wrong, wrong, wrong, self.typed)))
                 self.assertEqual((len(self.desk.asked), len(self.desk.answers)), (5, 1))       # three tries, no fourth
                 self.nothing_written()
 
     def test_a_slip_can_be_typed_again(self):
         self.assertEqual(self.sitting(self.submit(), answers=(
-            "", "yes", "yes", "abandon ability able about above", lambda: "  " + self.typed().upper().replace(" ", ",  ") + " ")), 0)
+            "", "yes", "", "yes", lambda: self.phone_words()[0], lambda: self.typed() + " abandon",       # none of these is a try
+            "abandon ability able about above", "abandon ability able about above", lambda: "  " + self.typed().upper().replace(" ", ",  ") + " ")), 0)
         self.assertEqual({k.words for k in config.load_keys(self.ctx).values()}, {self.typed()})
+        self.assertIn("2 tries are left", self.desk.text)
+        self.assertIn("one try is left", self.desk.text)
+
+    def test_the_terminal_never_shows_the_words(self):
+        """Else they could be copied without a look at the phone. Not by root itself, and not by a gate that can work them
+        out and sends them as the phone's name or as the device of a try that is refused."""
+        five = ["walrus", "tornado", "gorilla", "cactus", "pistol"]
+        wrong = "abandon ability able about above"
+
+        def from_the_gate():
+            w = canon.strict_loads((self.ctx.run / "enrol-window.json").read_bytes())
+            rec = {"type": "enrol", "sitting": w["sitting"], "code": "x", "label": " ".join(five), "keys": [],
+                   "seen": {"login": "a@example.com", "node": " ".join(five), "node_id": "nX", "ip": PHONE_IP}}
+            state.write_file(self.ctx.run / "enrol" / "enrol-x", canon.canonical(rec), 0o600)
+        with mock.patch.object(words, "check_words", return_value=five):
+            for answers, done in ((("", "yes", " ".join(five)), True), (("", "yes", "", wrong, wrong, wrong), False), (("", "no"), False)):
+                with self.subTest(answers=answers):
+                    self.setUp()
+                    out = self.sitting(from_the_gate, self.submit(label=" ".join(five)), answers=answers)
+                    self.assertEqual(out == 0, done)
+                    self.assertIn("A try was refused", self.desk.text)
+                    said = self.desk.said[:-1] if done else self.desk.said            # after the words the name may be shown
+                    shown = "\n".join(said + self.desk.asked + [str(out)]).lower()
+                    for word in five:
+                        self.assertNotIn(word, shown)
 
     def test_a_key_changed_on_the_way_does_not_match(self):
         """What the page made and what root got differ: the words of the phone are not root's."""

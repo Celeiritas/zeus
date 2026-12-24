@@ -219,7 +219,7 @@ def _wait(ctx, say, sitting, code, users, loaded, owners):
                     raise Bad("its login is not an owner")
                 return got
             except Bad as e:
-                say("A try%s was refused: %s." % (" from " + plain(sub["seen"]["node"]) if sub else "", e))
+                say("A try was refused: %s." % e)                  # nothing of the sender's: see _typed
         time.sleep(POLL_S)
     raise NoSitting("ten minutes passed, so the registration is closed")
 
@@ -230,14 +230,22 @@ def _yes(ctx, question):
 
 def _typed(ctx, check, say):
     """The words of the phone, typed here. This terminal never shows root's own, so nobody can agree without looking at
-    the phone. Three tries, for slips; capitals, commas and extra spaces do not matter."""
-    for left in reversed(range(WORD_TRIES)):
-        got = ctx.ask("Type the five words the phone shows, in their order: ")
-        if got.lower().replace(",", " ").split() == check:
+    the phone. Nor does it show, before this, any text the gate or the phone may choose (the name of the phone, who sent a
+    refused try): a gate that slipped in its own keys can work root's words out, and would have them printed there.
+    Three tries, for slips; a line that is not five words is none. Capitals, commas and extra spaces do not matter."""
+    left = WORD_TRIES
+    while True:
+        got = ctx.ask("Type the five words the phone shows, all on one line, then press Enter: ").lower().replace(",", " ").split()
+        if got == check:
             return True
-        if left:
-            say("These are not the words. Look at the phone and type them again.")
-    return False
+        if len(got) != len(check):
+            say("That was not five words. Type all five on one line, with spaces between them.")
+            continue
+        left -= 1
+        if not left:
+            return False
+        say("These words did not match. Look at the phone and type them again; %s." % (
+            "one try is left" if left == 1 else "%d tries are left" % left))
 
 
 def enroll(ctx, wanted, say):
@@ -287,9 +295,9 @@ def _sitting(ctx, wanted, say):
 def _confirm(ctx, got, sitting, loaded, say):
     where = {k.claim for k in got.keys}
     many = "%d key%s" % (len(got.keys), "" if len(got.keys) == 1 else "s")
-    say("\nThe phone sent %s:\n  device   %s (%s)\n  login    %s\n  name     %s\n  keys for %s\n  saved    %s (the phone "
+    say("\nThe phone sent %s:\n  device   %s (%s)\n  login    %s\n  keys for %s\n  saved    %s (the phone "
         "says so; the server cannot check it)\n" % (
-            many, got.node, plain(got.node_id), got.login, plain(got.label, 40),
+            many, got.node, plain(got.node_id), got.login,
             ", ".join(loaded.actions[k.action].title for k in got.keys),
             "in the phone's password manager" if where == {"synced"} else "on the phone only" if where == {"device"}
             else "some in the password manager, some on the phone only"))
@@ -297,11 +305,11 @@ def _confirm(ctx, got, sitting, loaded, say):
         raise NoSitting("you did not say yes")
     check = words.check_words(sitting, got.rows)
     if not _typed(ctx, check, say):
-        raise NoSitting("the words did not match. If you typed what the phone shows, a key was changed on its way: do not try "
-                        "again before you know why")
+        raise NoSitting("the words did not match three times. Mistyped? Then run `zeus-root enroll` again. Typed exactly what "
+                        "the phone shows? Then a key was changed on its way: stop until you know why")
     _write(ctx, got, " ".join(check), loaded)
     old = [k for k in loaded.keys.values() if k.revoked is None and k.action in {g.action for g in got.keys}]
-    say("Registered. Now run the Self-test on the phone, and its check of every key.")
+    say("Registered, with the name %s. Now run the Self-test on the phone, and its check of every key." % plain(got.label, 40))
     if old:
         say("Older keys for the same actions still work: %s. `zeus-root keys` lists them, `zeus-root revoke <key>` ends "
             "one." % ", ".join(k.ref for k in old))
