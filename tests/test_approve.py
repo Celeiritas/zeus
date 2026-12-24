@@ -66,6 +66,92 @@ class ApproveBase(unittest.TestCase):
         return [json.loads(l) for l in self.run_log.read_text().splitlines()] if self.run_log.exists() else []
 
 
+class OlderTest(ApproveBase):
+    """A waiting request can become older than what runs without a newer request to replace it: the owner installs by hand,
+    or Hermes's message about an older commit arrives after the newer one was deployed."""
+    def live(self, sha, version, runs=None):
+        """Zeus deployed sha as version last; the program answers `runs` (None: it does not answer)."""
+        (self.data / "state").mkdir(parents=True, exist_ok=True)
+        (self.data / "state" / "you--app.json").write_text(json.dumps({"deployed": {"sha": sha, "version": version}}))
+        self.cfg.repos["you/app"].health = {"http": "http://127.0.0.1:1/api/health"}
+        self.answers(runs)
+
+    def answers(self, runs):
+        def answer(url):
+            if runs is None:
+                raise OSError("nothing listens")
+            return 200, {"version": runs}
+        p = mock.patch.object(deploy, "http_answer", answer)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def refused(self, rid, why):
+        got = self.store.read(rid)
+        self.assertEqual(got["state"], "refused")
+        self.assertIn(why, got["reason"])
+        self.assertIn(why, self.out[0])
+        self.assertEqual(self.runs(), [])
+        self.assertEqual(self.store.pending(queue.WAITING), [])
+
+    def test_a_late_message_about_an_older_commit_is_not_deployed_over_the_newer_one(self):
+        old, new = self.remote.commit("4.9.0"), self.remote.commit("4.9.1")
+        for runs in (None, "4.9.1"):
+            self.live(new, "4.9.1", runs)
+            rec = queue.admit(self.store, self.cfg, {"type": queue.MESSAGE_TYPE, "repo": "you/app", "sha": old, "previous": None,
+                                                     "subject": "x", "version": "4.9.0", "checks": "none", "changelog": [],
+                                                     "seen": queue.stamp(NOW)}, NOW)
+            self.assertEqual(rec["state"], "pending")           # the real way in: only the queue is looked at here
+            self.assertEqual(self.approve(rec["id"], old), 1)
+            self.refused(rec["id"], "older than what runs now (4.9.1)")
+        self.assertEqual(self.janus_requests(), [])
+
+    def test_a_newer_version_installed_by_hand_makes_the_request_older(self):
+        first = self.remote.commit("4.8.0")
+        self.live(first, "4.8.0", "4.10.0")
+        sha, rec = self.pending("4.9.0")
+        self.assertEqual(self.approve(rec["id"], sha), 1)
+        self.refused(rec["id"], "older than what runs now (4.10.0)")
+
+    def test_older_while_janus_was_asked(self):
+        first = self.remote.commit("4.8.0")
+        self.live(first, "4.8.0", "4.8.0")
+        sha, rec = self.pending("4.9.0")
+        real = approve.Janus.run
+
+        def run(janus):
+            self.answers("4.10.0")                              # installed by hand in the meantime
+            return real(janus)
+        with mock.patch.object(approve.Janus, "run", run):
+            self.assertEqual(self.approve(rec["id"], sha), 1)
+        self.assertEqual(len(self.janus_requests()), 1)
+        self.refused(rec["id"], "older than what runs now (4.10.0)")
+
+    def test_what_is_not_older_is_still_approved(self):
+        first = self.remote.commit("4.9.0")
+        for version, deployed, runs in (("4.9.1", "4.9.0", "4.9.0"),    # the normal case
+                                        ("4.9.0", "4.9.0", "4.9.0"),    # a fix that keeps the version
+                                        ("4.8.0", "4.9.0", "4.9.0"),    # a newer commit that takes the version back
+                                        ("4.9.2", "4.9.0", None),       # the program does not answer
+                                        ("4.9.3", "4.9.0", "4.9.2"),    # installed by hand, but older than this
+                                        ("4.9.3", "4.9.0", "dev")):     # no numbers: nothing can be said
+            self.live(first, deployed, runs)
+            sha, rec = self.pending(version)
+            self.assertEqual(self.approve(rec["id"], sha), 0, (version, runs, self.out))
+            done = self.store.read(rec["id"])
+            self.store.write(dict(done, state="deployed"))
+
+    def test_the_commit_deployed_last_and_a_main_that_was_set_back_are_not_older(self):
+        old, new = self.remote.commit("4.9.0"), self.remote.commit("4.9.1")
+        self.live(new, "4.9.1", "4.9.1")
+        rec = commands.request(self.store, self.cfg, "you/app", now=NOW, again=True)
+        self.assertEqual(self.approve(rec["id"], new), 0, self.out)
+        self.store.write(dict(self.store.read(rec["id"]), state="deployed"))
+        git("push", "-q", "-f", str(self.remote.bare), old + ":refs/heads/main", cwd=self.remote.work)
+        rec = commands.request(self.store, self.cfg, "you/app", now=NOW + timedelta(minutes=1))
+        self.assertEqual((rec["sha"], rec["state"]), (old, "pending"))
+        self.assertEqual(self.approve(rec["id"], old), 0, self.out)
+
+
 class ApproveTest(ApproveBase):
     # allowed
     def test_allowed_approves_logs_and_starts_the_deploy(self):
