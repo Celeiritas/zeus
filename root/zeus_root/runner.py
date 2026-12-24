@@ -83,7 +83,7 @@ SENTENCES = {
     "undo-failed": "{title} failed, and its undo failed too",
     "key-checked": "This key checked out. Nothing ran.",
     "crashed": "Root stopped while {title} ran, so it may be half done; nothing was put back.",
-    "crashed-put-back": "Root stopped while {title} ran, so it may be half done; it is being put back.",
+    "crashed-put-back": "Root stopped while {title} ran, so it may be half done; it will be put back (after a game, if one runs).",
     "pause": "Zeus refused 3 tries; root changes are paused for an hour",
 }
 

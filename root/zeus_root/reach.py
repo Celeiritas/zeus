@@ -19,7 +19,8 @@ it moves to reach/done/ once its lines are written.
 The reach file is on disk before the script starts (`armed`, Z3): a script that can cut the phone off may be cut off
 itself (a crash, a power cut) after it changed the network and before root noted anything. Only the start that holds
 lib/lock runs scripts, so whoever holds the lock and finds an armed file knows that its start died: the change may be
-half done, no check-in can keep it, and it is put back at once ("root stopped while it ran").
+half done, no check-in can keep it, and it is put back without waiting for its deadline ("root stopped while it ran").
+Only a running game still delays it, by at most `reach_game_max_s`, as it delays every put-back (design §16.7).
 
 A deadline is kept on two clocks: the wall clock, and the seconds since this boot, which nobody sets. Whichever passes
 first counts, so a wall clock that ran ahead when the wait began, and was set right since, no longer puts back late.
