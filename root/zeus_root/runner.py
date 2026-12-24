@@ -63,7 +63,7 @@ _LOG_OPEN = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0
 # {title} is the entry's title. Serve's reasons are serve.REASONS (class other, attention serve-changed).
 RUNNER_REFUSALS = {
     "busy": ("other", None, "Another root change was running, so this one did not start. Nothing ran; try again."),
-    "paused": ("other", None, "Root changes are paused for now. Nothing ran."),
+    "paused": ("other", None, "Changes are paused for now. Nothing ran. To end the pause, run at the PC: sudo zeus-root resume"),
     "rate-limit": ("other", None, "{title} ran too recently or too often today. Nothing ran."),
     "game": ("other", None, "A game is running, so {title} did not start. Nothing ran."),
     "script-changed": ("other", "list-changed", "The script of {title} changed since the list was made. Nothing ran."),
