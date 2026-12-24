@@ -1,0 +1,15 @@
+# zeus-root-gate.socket: systemd listens for the gate (docs/design.md §16.3). The installer (Z5) replaces {{GATEPORT}}
+# with config.json's gateport. It is below 1024, so no program of a normal user can bind it, also not while this unit
+# is stopped, and answer "Done" for a run that never happened. Idle, this costs nothing: the gate is not running.
+[Unit]
+Description=Zeus root gate: the key page's port on this machine
+
+[Socket]
+ListenStream=127.0.0.1:{{GATEPORT}}
+Accept=no
+# The gate's own IP rules do not cover a socket that systemd opened, so they stand here as well.
+IPAddressAllow=localhost
+IPAddressDeny=any
+
+[Install]
+WantedBy=sockets.target

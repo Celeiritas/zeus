@@ -1,0 +1,21 @@
+# zeus-root-run.service: one start of root's runner (docs/design.md §16.4 steps 6 to 9), started by zeus-root-run.path.
+# No network: tailscaled's, systemd's and D-Bus's sockets in the file system still answer. /run/zeus-root is one
+# writable mount, so moving a record from the inbox to work/ stays a rename. /etc stays writable for the firewall.
+[Unit]
+Description=Zeus root: take the inbox, run at most one listed script
+# A start that fails waits 10 s itself. A start limit would stop every root action until somebody restarts the path.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/zeus-root/zeus-root run
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=true
+ReadWritePaths=/var/lib/zeus-root /var/log/zeus-root /run/zeus-root
+UMask=0022
+KillMode=control-group
+# The sum of what one start may wait for, with three put-backs (tests/test_root_units.py adds it up).
+TimeoutStartSec=900

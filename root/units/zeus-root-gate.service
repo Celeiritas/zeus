@@ -1,0 +1,53 @@
+# zeus-root-gate.service: the gate (docs/design.md §16.4 step 5), started by its socket, gone after two idle minutes.
+# It talks to the web, so it may do nothing: an account without rights, no network but this machine, and three folders
+# it can write to (and a private /tmp). What must stay reachable: /proc with every process and /proc/net (who connects, whether a game runs)
+# and tailscaled's socket. So no ProtectProc=, ProcSubset=, PrivateUsers= or PrivateNetwork= here.
+[Unit]
+Description=Zeus root gate: passes the key page's requests to root's inbox
+Requires=zeus-root-gate.socket
+After=zeus-root-gate.socket
+# A gate that cannot work waits 5 s before it ends. A start limit would close the socket until somebody restarts it.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/zeus-root-gate/zeus-root-gate
+User=zeus-root-gate
+Group=zeus-root-gate
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=/dev/shm
+# Said once more for /run: with ProtectControlGroups= or ProtectKernelTunables=, systemd 255 leaves /run writable under
+# ProtectSystem=strict (seen by tests/units/run.sh). Only the owners of the folders would then stop the gate.
+ReadOnlyPaths=/run
+StateDirectory=zeus-root-gate
+StateDirectoryMode=0700
+ReadWritePaths=/run/zeus-root/inbox /run/zeus-root/enrol
+IPAddressAllow=localhost
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# No file bigger than 1 MB, so a gate that was taken over cannot fill /run with one.
+LimitFSIZE=1M
+LimitCORE=0
+MemoryMax=64M
+TasksMax=64
+KillMode=control-group
+TimeoutStopSec=10
