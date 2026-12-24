@@ -109,7 +109,7 @@ def lock_held():
     return False
 
 
-def run_ended(rec, now):
+def run_ended(rec, now, held):
     """Why an approved or deploying record is not running any more, or None while it is: the rule of zeus/queue.py
     run_ended(), here again because the plugin is installed on its own (a test holds the two together)."""
     run = rec.get("deploy") if isinstance(rec.get("deploy"), dict) else {}
@@ -117,7 +117,7 @@ def run_ended(rec, now):
         return "approved, but the deploy did not start: %s" % run.get("error")
     approval = rec.get("approval") if isinstance(rec.get("approval"), dict) else {}
     began = _when(run.get("run_started") or run.get("at") or approval.get("at"))
-    if lock_held() or (began and now - began < timedelta(seconds=START_S)):
+    if held or (began and now - began < timedelta(seconds=START_S)):
         return None
     return "the deploy was cut off before it ended" if rec["state"] == "deploying" else "approved, but the deploy never ran"
 
@@ -322,10 +322,11 @@ def snapshot(now=None):
     """Everything the page shows, from files only. Nothing is written."""
     now = now or datetime.now(timezone.utc).astimezone()
     q = data() / "queue"
+    held = lock_held()                      # before the records: a run that ends in between was still running
     waiting, deploying, ended, real, repeats = [], [], [], [], []
     for rec in _records(q):                 # Zeus keeps what waits and what runs here, everything else in .done/
         if rec.get("state") in RUNNING:
-            why = run_ended(rec, now)
+            why = run_ended(rec, now, held)
             if why:                         # a reboot or a kill in the middle: shown as failed, nothing is written
                 ended.append(dict(rec, state="failed", reason=why))
             else:

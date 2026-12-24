@@ -126,6 +126,18 @@ class ThronePluginTest(unittest.TestCase):
                 self.assertEqual([r["state"] for r in page["history"]], [] if alive else ["failed"], (state, run, held))
             self.assertEqual(path.read_bytes(), before, "a read writes nothing")
 
+    def test_a_deploy_that_ends_while_the_page_is_read_is_not_called_cut_off(self):
+        self.rec("20261021-090000-argus-ui-aaaaaaa", state="deploying", deploy={"run_started": stamp(self.now - timedelta(hours=1))})
+        lock, real = queue.Lock(self.data / "lock").__enter__(), self.p._records
+
+        def records(folder):                                   # the record is read, then the run ends and lets go
+            recs = list(real(folder))
+            lock.__exit__()
+            return recs
+        with mock.patch.object(self.p, "_records", records):
+            s = self.p.snapshot(self.now)
+        self.assertEqual((len(s["deploying"]), s["history"]), (1, []))
+
     def test_repeat_requests_never_push_history_off_the_page(self):
         self.rec("20261021-090000-argus-ui-aaaaaaa", state="failed", reason="the build failed")
         self.rec("20261020-090000-argus-ui-aaaaaaa", state="refused", reason="already waiting as x; nothing was fetched")

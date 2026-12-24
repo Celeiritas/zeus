@@ -138,7 +138,7 @@ class Store:
                 continue
             try:
                 rec = json.loads(p.read_text(encoding="utf-8"))
-            except ValueError:
+            except (OSError, ValueError):       # gone since the listing (a deploy just ended), or broken
                 continue
             if rec.get("state") in states:
                 recs.append(rec)

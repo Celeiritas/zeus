@@ -334,6 +334,11 @@ class CommandsTest(unittest.TestCase):
             doc = commands.status(self.store, self.cfg, now=NOW + timedelta(hours=1))
         self.assertEqual(([r["id"] for r in doc["deploying"]], doc["history"]), ([rec["id"]], []))
 
+    def test_a_record_that_leaves_the_queue_while_it_is_read_stops_nothing(self):
+        sha, rec = self.pending_one()
+        (self.store.queue / "20261020-090000-app-gone.json").mkdir()       # listed, and cannot be read
+        self.assertEqual([r["id"] for r in self.store.pending()], [rec["id"]])
+
     def test_repeat_requests_never_push_history_out_of_status(self):
         sha, rec = self.pending_one()
         self.store.write(dict(rec, state="failed", reason="the build failed"))
