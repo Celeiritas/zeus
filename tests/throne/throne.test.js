@@ -18,10 +18,12 @@ const fs = require('fs'), path = require('path'), http = require('http');
 const D = process.env.ZEUS_DATA, SHA = 'a'.repeat(40), PREV = 'b'.repeat(40);
 const WHO = {'Tailscale-User-Login': 'owner@example.com', 'X-Forwarded-For': '203.0.113.7'};
 const iso = h => new Date(Date.now() + h * 3600e3).toISOString();
-function rec(id, extra = {}, folder = 'queue') {
+// a record in the folder where Store.write() in zeus/queue.py puts one in that state
+const where = state => ['pending', 'held', 'approved', 'deploying'].includes(state) ? 'queue' : 'queue/.done';
+function rec(id, extra = {}) {
   const r = {id, action: 'deploy', state: 'pending', repo: 'you/argus-ui', sha: SHA, previous: PREV, subject: 'Mentor: Learn phase', version: '4.9.0',
     checks: 'success', changelog: ['- Learn cards before practice', '- A hint ladder'], files: 12, rules_changed: [], seen: iso(-1), expires: iso(48), approval: null, deploy: null, ...extra};
-  fs.writeFileSync(path.join(D, folder, id + '.json'), JSON.stringify(r));
+  fs.writeFileSync(path.join(D, where(r.state), id + '.json'), JSON.stringify(r));
 }
 function askRec(id, extra = {}) {
   const r = {id, kind: 'decision', tier: 3, state: 'open', project: 'zeus', title: 'Tiers as proposed?', options: ['Yes, as proposed', 'Tier 1 without the second tap'],
@@ -33,7 +35,7 @@ run(async b => {
   rec('20261023-090000-argus-ui-aaaaaaa');
   rec('20261023-080000-realm-ccccccc', {repo: 'you/realm', sha: 'c'.repeat(40), version: null, subject: 'Widen the inbox route', checks: 'none', files: 2, rules_changed: ['janus/routes.json']});
   rec('20261020-090000-hermes-ddddddd', {repo: 'you/hermes', sha: 'd'.repeat(40), version: '0.9.0', expires: iso(-2)});
-  rec('20261019-090000-argus-ui-eeeeeee', {state: 'failed', version: '4.8.1', reason: 'the build failed before the install; nothing was changed'}, 'queue/.done');
+  rec('20261019-090000-argus-ui-eeeeeee', {state: 'failed', version: '4.8.1', reason: 'the build failed before the install; nothing was changed'});
   fs.writeFileSync(path.join(D, 'log', 'deploy-20261019-090000-argus-ui-eeeeeee.log'), 'zeus: t deploying you/argus-ui 4.8.1\nbuild: error\n');
   fs.writeFileSync(path.join(D, 'state', 'you--argus-ui.json'), JSON.stringify({repo: 'you/argus-ui',
     deployed: {sha: 'f'.repeat(40), version: '4.8.0', at: iso(-30), approval: {user: 'owner@example.com', via: 'elaia', node: 'phone'}}, previous: {sha: PREV, version: '4.7.0'}}));
@@ -94,8 +96,12 @@ run(async b => {
   check(JSON.stringify(calls().find(c => c[0] === 'decline')) === JSON.stringify(['decline', '20261023-080000-realm-ccccccc', '--reason', 'not-ready', '--user', 'owner@example.com', '--ip', '203.0.113.7']), 'Decline sends the reason word');
   check(await p.locator('.tablet').count() === 0 && await yes(p).locator('.empty').textContent() === 'Nothing needs your yes.', 'the list is empty and says so in one sentence');
 
-  // deployed now: roll back by holding Space
+  // deployed now: roll back by holding Space, once nothing deploys any more
   const live = p.locator('.live[data-repo="you/argus-ui"]');
+  check(await live.locator('button.back, button.again').count() === 0 && /Zeus is deploying a new version now\./.test(await live.textContent()), 'while Zeus deploys it: no Roll back and no Install again, and the row says why');
+  fs.unlinkSync(path.join(D, 'queue', '20261023-090000-argus-ui-aaaaaaa.json'));
+  rec('20261023-090000-argus-ui-aaaaaaa', {state: 'deployed'});
+  await live.locator('button.back').waitFor({timeout: 5000});
   check(/4\.8\.0/.test(await live.textContent()) && /by owner@example\.com · phone \(elaia\)/.test(await live.textContent()), 'Deployed now: version, when, who and from where');
   const back = live.locator('button.back');
   check(await back.locator('.hold-label').textContent() === 'Roll back to 4.7.0', 'Roll back names its target');
@@ -218,11 +224,11 @@ run(async b => {
   rec(OLD, {sha: '3'.repeat(40), version: '4.33.0', subject: 'Merge pull request #40 from you/feat/y', changelog: ['## 4.33.0', '- **Pads is now Controllers.**'], expires: iso(30)});
   const STATES = ['deployed', 'declined', 'superseded', 'expired', 'failed', 'deployed', 'rolled-back', 'declined', 'deployed', 'superseded', 'deployed', 'expired'];
   STATES.forEach((st, i) => { const id = `202610${String(10 + i).padStart(2, '0')}-090000-argus-ui-${String(i).padStart(7, '0')}`;
-    rec(id, {state: st, version: `4.${20 + i}.0`, reason: st === 'deployed' ? undefined : `it was ${st}`}, 'queue/.done');
+    rec(id, {state: st, version: `4.${20 + i}.0`, reason: st === 'deployed' ? undefined : `it was ${st}`});
     fs.writeFileSync(path.join(D, 'log', `deploy-${id}.log`), `zeus: t deploying you/argus-ui 4.${20 + i}.0\n`); });
-  rec('20261030-090000-argus-ui-7777777', {state: 'refused', version: '4.33.0', reason: 'already installed'}, 'queue/.done');
-  rec('20261030-090001-argus-ui-7777778', {state: 'refused', version: '4.33.0', reason: 'already waiting as 20261101-050000-argus-ui-3333333; nothing was fetched'}, 'queue/.done');
-  rec('20261001-090000-argus-ui-7777779', {state: 'refused', version: '4.19.0', reason: 'commit 7777779 is not on main of you/argus-ui'}, 'queue/.done');
+  rec('20261030-090000-argus-ui-7777777', {state: 'refused', version: '4.33.0', reason: 'already installed', repeat: 'installed'});
+  rec('20261030-090001-argus-ui-7777778', {state: 'refused', version: '4.33.0', reason: 'already waiting as 20261101-050000-argus-ui-3333333', repeat: 'waiting'});
+  rec('20261001-090000-argus-ui-7777779', {state: 'refused', version: '4.19.0', reason: 'commit 7777779 is not on main of you/argus-ui'});
   const before = calls().length;
 
   const m = await page(b, 412, 915); await m.setExtraHTTPHeaders(WHO);
@@ -366,10 +372,10 @@ run(async b => {
     && await z.locator('.tablet .same').count() === 1, '0.7.1: the equal-version card says in one line why it is there (and no other card does)');
   if (process.env.SHOTS) { await eq.scrollIntoViewIfNeeded(); await z.screenshot({path: path.join(process.env.SHOTS, 'equal-version-412x915.png')}); }
   const same = z.locator('.tablet[data-id="20261111-060001-hermes-ddddddd"] .do .meta');
-  check(await same.textContent() === 'This is the version Zeus deployed last. He installs it again, then checks that it works. If the check fails, there is nothing for him to put back.',
-    'the very commit Zeus deployed last: the sentence promises no put-back (zeus/deploy.py restore() has none)');
+  check(await same.textContent() === 'This is the version Zeus deployed last. He installs it again, then checks that it works. If the check fails, he puts 0.8.0 back.',
+    'the very commit Zeus deployed last: the sentence names the version before it (zeus/deploy.py way_back())');
   await z.close();
-  rec('20261111-070000-argus-ui-5555555', {state: 'deploying', sha: '5'.repeat(40), version: '4.38.0', deploy: {started: true, unit: 'zeus-deploy-x'}}, 'queue/.done');
+  rec('20261111-070000-argus-ui-5555555', {state: 'deploying', sha: '5'.repeat(40), version: '4.38.0', deploy: {started: true, unit: 'zeus-deploy-x', run_started: iso(0)}});
   const dp = await page(b, 412, 915); await dp.setExtraHTTPHeaders(WHO);
   await dp.goto(BASE + "throne"); await dp.locator(".run").first().waitFor();
   const ylv = dp.locator('.live[data-repo="you/argus-ui"]');
@@ -377,16 +383,24 @@ run(async b => {
   check(/If it fails after the install, Zeus puts 4\.33\.0 back\./.test(await dp.locator('.run').textContent()), 'a running deploy names the version that would come back');
   check(/the newer version was installed some other way/.test(await dp.locator('.live[data-repo="you/hermes"]').textContent()) === false, 'hermes has no drift: nothing said');
   await dp.close();
-  fs.unlinkSync(path.join(D, 'queue', '.done', '20261111-070000-argus-ui-5555555.json'));
+  fs.unlinkSync(path.join(D, 'queue', '20261111-070000-argus-ui-5555555.json'));
+  // a reboot in the middle of a deploy: the record still says deploying, but nothing runs, so nothing is held back
+  rec('20261111-073000-argus-ui-5555556', {state: 'deploying', sha: '5'.repeat(40), version: '4.38.0', deploy: {started: true, unit: 'zeus-deploy-z', run_started: iso(-1)}});
+  const co = await page(b, 412, 915); await co.setExtraHTTPHeaders(WHO);
+  await co.goto(BASE + 'throne'); await co.locator('.live').first().waitFor();
+  check(await co.locator('.run').count() === 0 && /the deploy was cut off before it ended/.test(await co.locator('.hist .hrow').first().textContent())
+    && await co.locator('.live[data-repo="you/argus-ui"] button.back').count() === 1, 'a deploy that was cut off is a failure in History, and Roll back is offered');
+  await co.close();
+  fs.unlinkSync(path.join(D, 'queue', '20261111-073000-argus-ui-5555556.json'));
   // 0.7.1: while Zeus rolls a program back (what runs is then older than his record), the row does not say "a new version"
-  rec('20261111-080000-argus-ui-6666666', {action: 'rollback', state: 'deploying', sha: PREV, version: '4.32.0', deploy: {started: true, unit: 'zeus-deploy-y'}}, 'queue/.done');
+  rec('20261111-080000-argus-ui-6666666', {action: 'rollback', state: 'deploying', sha: PREV, version: '4.32.0', deploy: {started: true, unit: 'zeus-deploy-y', run_started: iso(0)}});
   const rb = await page(b, 412, 915); await rb.setExtraHTTPHeaders(WHO);
   await rb.goto(BASE + 'throne'); await rb.locator('.run').first().waitFor();
   const rblv = rb.locator('.live[data-repo="you/argus-ui"]');
   check(/Zeus is rolling it back now\./.test(await rblv.textContent()) && !/deploying a new version|installed some other way/.test(await rblv.textContent()), '0.7.1: while Zeus rolls it back, the row says so, not "a new version"');
   if (process.env.SHOTS) { await rblv.scrollIntoViewIfNeeded(); await rb.screenshot({path: path.join(process.env.SHOTS, 'rolling-back-412x915.png')}); }
   await rb.close();
-  fs.unlinkSync(path.join(D, 'queue', '.done', '20261111-080000-argus-ui-6666666.json'));
+  fs.unlinkSync(path.join(D, 'queue', '20261111-080000-argus-ui-6666666.json'));
   // Install ... again goes by the same rule as Zeus: the version text he deployed is the one that answers, and nothing else waits
   fs.writeFileSync(process.env.ZEUS_CONFIG, JSON.stringify({version: 1, repos: {'you/argus-ui': {health: {http: at('4.36.0')}}, 'you/hermes': {health: {http: at('1.0.0-rc1')}}}}));
   fs.writeFileSync(path.join(D, 'state', 'you--hermes.json'), JSON.stringify({repo: 'you/hermes', deployed: {sha: 'd'.repeat(40), version: '1.0.0-rc1', at: iso(-1)}}));

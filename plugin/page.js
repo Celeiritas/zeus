@@ -16,7 +16,6 @@ leafy.register('throne', (() => {
   const REASONS = [['not-now', 'Not now'], ['not-ready', 'Not ready'], ['wrong-commit', 'Wrong commit'], ['testing', 'Still testing']];
   const FILTERS = [['all', 'All'], ['waiting', 'Waiting'], ['expired', 'Expired'], ['failed', 'Failed']];
   const FAILED = ['failed', 'rolled-back', 'refused'];
-  const repeat = r => r.state === 'refused' && /^already (installed|waiting as )/.test(r.reason || '');   // zeus/queue.py admit(): nothing was asked, nothing went wrong
   const NEWEST = 5;   // History shows the newest five rows; one control shows the rest
   const LONG = 20;    // notes longer than this get a second Hide the notes at their end
   let A = null, ROOT = null, S = null, filter = 'all', timer = 0, said = '', heard = '', stale = false, askedOpen = false, olderOpen = false, repeatsOpen = false;
@@ -49,11 +48,12 @@ leafy.register('throne', (() => {
   }
   // the one sentence under Deploy: what happens, and what Zeus puts back if the health check fails. He puts back his
   // own last deploy (state.deployed), which is not always what runs now; the sentence says so when they differ. When the
-  // request IS his last deploy (the same commit), restore() in zeus/deploy.py has nothing to put back, and says so.
+  // request IS his last deploy (the same commit), he puts the one before it back, if there is one.
+  const wayBack = (d, sha) => d.deployed && d.deployed.sha === sha ? d.previous : d.deployed;   // way_back() in zeus/deploy.py
   function consequence(r) {
     const d = liveOf(r), own = d.deployed && ver(d.deployed), run = runs(d);
     if (own && d.deployed.sha && d.deployed.sha === r.sha)
-      return 'This is the version Zeus deployed last. He installs it again, then checks that it works. If the check fails, there is nothing for him to put back.';
+      return `This is the version Zeus deployed last. He installs it again, then checks that it works. If the check fails, ${d.previous ? `he puts ${ver(d.previous)} back.` : 'there is nothing for him to put back.'}`;
     const back = !own ? 'there is no earlier version for him to put back.'
       : run && run !== own && d.drift !== 'same' ? `he puts back ${own}, his own last deploy (not ${run}, which runs now).` : `he puts ${own} back.`;
     return `Zeus installs it, then checks that it works. If the check fails, ${back}`;
@@ -133,7 +133,7 @@ leafy.register('throne', (() => {
     </li>`;
   }
   function running(r) {
-    const own = liveOf(r).deployed, back = own && own.sha !== r.sha ? ver(own) : '';   // what restore() in zeus/deploy.py puts back
+    const to = wayBack(liveOf(r), r.sha), back = to ? ver(to) : '';
     return `<li class="run" data-id="${e(r.id)}">
       <h4>${r.action === 'rollback' ? 'Rolling back' : 'Deploying'} ${e(name(r))} ${e(ver(r))}</h4>
       <ol class="stages" aria-label="Stages">${(r.stages || []).map(s => { const [i, w] = STAGE[s.state] || STAGE.todo;
@@ -147,7 +147,8 @@ leafy.register('throne', (() => {
   // target is older than a person would expect, so it sits folded behind "Other actions". One Check main again per program.
   // What is installed is no longer asked about (zeus/queue.py), so Install ... again is the way to ask for it once more.
   // While Zeus deploys that program, what runs moves ahead of his record (after the install, before the health check
-  // passes), so no drift sentence then: only what is true.
+  // passes), so no drift sentence then: only what is true. Nor Roll back or Install again: Zeus would refuse them, or do
+  // them after a deploy that changed what they mean.
   const DRIFT = {newer: own => `Zeus's own last deploy was ${own}; the newer version was installed some other way.`,
     older: own => `Zeus's own last deploy was ${own}; an older version runs instead.`,
     'no-record': () => 'Zeus has not deployed it yet; this version was installed some other way.'};
@@ -155,13 +156,13 @@ leafy.register('throne', (() => {
     const l = d.deployed, p = d.previous, k = e(name(d)), id = e(d.repo.replace('/', '--')), run = runs(d);
     const odd = d.drift in DRIFT, open = openOther.has(d.repo), busy = (S.deploying || []).find(x => x.repo === d.repo);
     const who = l && l.approval && l.approval.user ? `, approved${by(l.approval)}` : '';
-    const back = p ? `<div class="act"><button type="button" class="back" data-sha="${e(p.sha)}" aria-describedby="rb-${id}">Roll back to ${e(ver(p))}</button>
+    const back = p && !busy ? `<div class="act"><button type="button" class="back" data-sha="${e(p.sha)}" aria-describedby="rb-${id}">Roll back to ${e(ver(p))}</button>
         <p class="meta" id="rb-${id}">Zeus puts ${e(ver(p))} back in place of ${e(run || ver(l || {}))}, then checks that it works.</p></div>` : '';
     const again = run && l && run === l.version && !staged(d) && !busy && !S.waiting.some(r => r.repo === d.repo);   // as installed() in zeus/deploy.py; it never replaces a waiting request
     return `<li class="live" data-repo="${e(d.repo)}">
       <h4>${k}</h4>
       ${run ? `<p class="now">Runs now: <b>${e(run)}</b></p>` : l ? `<p class="now">Last deployed by Zeus: <b>${e(ver(l))}</b></p>` : ''}
-      ${busy && odd ? `<p class="meta">${busy.action === 'rollback' ? 'Zeus is rolling it back now.' : 'Zeus is deploying a new version now.'}</p>` : odd ? `<p class="meta">${e(DRIFT[d.drift](l ? ver(l) : ''))}</p>`
+      ${busy ? `<p class="meta">${busy.action === 'rollback' ? 'Zeus is rolling it back now.' : l && l.sha === busy.sha ? 'Zeus is installing it again now.' : 'Zeus is deploying a new version now.'}</p>` : odd ? `<p class="meta">${e(DRIFT[d.drift](l ? ver(l) : ''))}</p>`
         : l ? `<p class="meta">Zeus deployed it ${e(ago(l.at))}${who}.</p>` : run ? '' : '<p class="meta">Nothing deployed by Zeus yet.</p>'}
       ${staged(d) ? '<p class="meta">A new version comes from a pack staged by its session.</p>'
         : `<div class="act"><button type="button" class="re" data-repo="${e(d.repo)}" aria-describedby="re-${id}">Check main again</button>
@@ -183,13 +184,13 @@ leafy.register('throne', (() => {
     </li>`;
   }
   const shown = () => {
-    const w = S.waiting, h = S.history.filter(r => !repeat(r));
+    const w = S.waiting, h = S.history;
     return filter === 'waiting' ? w : filter === 'expired' ? h.filter(r => r.state === 'expired') : filter === 'failed' ? h.filter(r => FAILED.includes(r.state)) : h;   // All = what happened; waiting requests have their own section
   };
 
   function draw() {
     const focus = document.activeElement && ROOT.contains(document.activeElement) ? key(document.activeElement) : null;
-    const hist = shown(), repeats = S.history.filter(repeat), fresh = S.waiting.filter(r => !r.stale), olds = S.waiting.filter(r => r.stale);
+    const hist = shown(), repeats = S.repeats, fresh = S.waiting.filter(r => !r.stale), olds = S.waiting.filter(r => r.stale);
     ROOT.innerHTML = `<div class="throne">
       <p class="tline" id="tstatus" role="status">${e(said || S.line)}</p>
       <p class="sr" aria-live="polite" id="tstage"></p>

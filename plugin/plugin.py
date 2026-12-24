@@ -17,7 +17,7 @@ import socket
 import subprocess
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ID = re.compile(r"^\d{8}-\d{6}-[A-Za-z0-9._-]{1,100}$")
@@ -27,13 +27,14 @@ WORD = re.compile(r"^[a-z][a-z-]{0,23}$")
 REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")   # owner/name: never "..", never a flag
 WAITING = ("pending", "held")
 RUNNING = ("approved", "deploying")
+START_S = 120         # after the yes, a deploy-run may take this long to start (zeus/queue.py)
 STAGES = ("fetch", "checkout", "build", "install", "health")
 # what each stage leaves in log/deploy-<id>.log (zeus/deploy.py): the stage has begun once one of its marks is there.
 # A staged pack (docs/design.md §15) has no checkout or build of its own: its pack check and install script stand in.
 MARKS = (("fetch", ("zeus: ",)), ("checkout", ("checked out ", "pack checked: ")),
          ("build", ("running scripts/deploy.sh", "running the install script")),
          ("install", ("ZEUS_STAGE=install",)), ("health", ("health: ",)))
-HISTORY = 60          # rows the page gets; everything stays in queue/.done/
+HISTORY = 60          # rows the page gets, and as many repeat requests; everything stays in queue/.done/
 ASKED = 10            # answered and expired asks the page gets; every record stays in queue/
 TAIL = 80             # log lines the page gets
 # What really runs (0.7.0): a repository whose health is { "http": ... } is asked for its JSON `version`. Only this machine
@@ -65,22 +66,19 @@ def _read(p):
         return None
 
 
-def _records(folder, limit=None):
-    """The records in a folder, newest first (an id starts with its time). Broken files are skipped, never fixed."""
+def _records(folder):
+    """The records in a folder, newest first (an id starts with its time), read one by one. Broken files are skipped,
+    never fixed."""
     try:
         paths = sorted(Path(folder).glob("*.json"), reverse=True)
     except OSError:
-        return []
-    out = []
+        return
     for p in paths:
         if p.name.startswith("ask-"):       # the decision inbox's records share queue/; asks() reads them
             continue
         rec = _read(p)
         if rec and isinstance(rec.get("id"), str):
-            out.append(rec)
-            if limit and len(out) >= limit:
-                break
-    return out
+            yield rec
 
 
 def _when(s):
@@ -89,6 +87,39 @@ def _when(s):
         return t if t.tzinfo else t.astimezone()
     except ValueError:
         return None
+
+
+def lock_held():
+    """Does a deploy-run hold Zeus's lock now? It holds it for as long as it lives (zeus/queue.py lock_held(), the same)."""
+    try:
+        f = open(data() / "lock", "rb")
+    except OSError:
+        return False
+    with f:
+        try:
+            try:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except ImportError:                          # a Windows PC running the tests
+                import msvcrt
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            return True
+    return False
+
+
+def run_ended(rec, now):
+    """Why an approved or deploying record is not running any more, or None while it is: the rule of zeus/queue.py
+    run_ended(), here again because the plugin is installed on its own (a test holds the two together)."""
+    run = rec.get("deploy") if isinstance(rec.get("deploy"), dict) else {}
+    if run.get("started") is False:
+        return "approved, but the deploy did not start: %s" % run.get("error")
+    approval = rec.get("approval") if isinstance(rec.get("approval"), dict) else {}
+    began = _when(run.get("run_started") or run.get("at") or approval.get("at"))
+    if lock_held() or (began and now - began < timedelta(seconds=START_S)):
+        return None
+    return "the deploy was cut off before it ended" if rec["state"] == "deploying" else "approved, but the deploy never ran"
 
 
 def _config():
@@ -291,28 +322,34 @@ def snapshot(now=None):
     """Everything the page shows, from files only. Nothing is written."""
     now = now or datetime.now(timezone.utc).astimezone()
     q = data() / "queue"
-    waiting, expired = [], []
-    for rec in _records(q):
-        if rec.get("state") not in WAITING:
-            continue
-        exp = _when(rec.get("expires"))
-        if exp and exp <= now:          # shown as expired now; Zeus records it when he next lists the queue
-            expired.append(dict(rec, state="expired", reason=rec.get("reason") or "expired before anyone approved it"))
-        else:
-            waiting.append(rec)
-    done = _records(q / ".done", limit=HISTORY + 20)
-    deploying = []
-    for rec in done:
+    waiting, deploying, ended, real, repeats = [], [], [], [], []
+    for rec in _records(q):                 # Zeus keeps what waits and what runs here, everything else in .done/
         if rec.get("state") in RUNNING:
-            lines = log_tail(rec["id"], 15)
-            deploying.append(dict(rec, stages=stages(rec, lines), tail=lines))
-    history = expired + [dict(r, has_log=log_path(r["id"]).is_file()) for r in done if r.get("state") not in RUNNING]
+            why = run_ended(rec, now)
+            if why:                         # a reboot or a kill in the middle: shown as failed, nothing is written
+                ended.append(dict(rec, state="failed", reason=why))
+            else:
+                lines = log_tail(rec["id"], 15)
+                deploying.append(dict(rec, stages=stages(rec, lines), tail=lines))
+        elif rec.get("state") in WAITING:
+            exp = _when(rec.get("expires"))
+            if exp and exp <= now:          # shown as expired now; Zeus records it when he next lists the queue
+                ended.append(dict(rec, state="expired", reason=rec.get("reason") or "expired before anyone approved it"))
+            else:
+                waiting.append(rec)
+    for rec in _records(q / ".done"):       # each kind has its own rows, so repeats never push out what happened
+        (repeats if rec.get("repeat") else real).append(rec)
+        if len(real) >= HISTORY:
+            break
+    history = [dict(r, has_log=log_path(r["id"]).is_file())
+               for r in sorted(ended + real, key=lambda r: r["id"], reverse=True)[:HISTORY]]
     live = deployed_now()
     waiting = [dict(r, stale=is_stale(r, live)) for r in waiting]
     opened, asked = asks(now)
     return {"at": now.isoformat(timespec="seconds"), "line": status_line(waiting, live, opened, now),
             "asks": opened, "asked": asked,
-            "waiting": waiting, "deploying": deploying, "deployed": live, "history": history[:HISTORY], "alert": alert()}
+            "waiting": waiting, "deploying": deploying, "deployed": live, "history": history,
+            "repeats": repeats[:HISTORY], "alert": alert()}
 
 
 def _day(iso, now):

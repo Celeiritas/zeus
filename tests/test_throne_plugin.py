@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from zeus import config, queue
+from zeus import commands, config, queue
 
 R = Path(__file__).resolve().parent.parent
 SHA, PREV = "a" * 40, "b" * 40
@@ -56,14 +56,15 @@ class ThronePluginTest(unittest.TestCase):
         self.env.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def rec(self, rid, state="pending", folder="queue", **kw):
+    def rec(self, rid, state="pending", **kw):
+        """A record where Zeus himself puts one in that state (Store.write); returns its path."""
         r = {"id": rid, "action": "deploy", "state": state, "repo": "you/argus-ui", "sha": SHA, "previous": PREV,
              "subject": "Mentor: Learn phase", "version": "4.9.0", "checks": "success", "changelog": ["- Learn cards"],
              "files": 12, "rules_changed": [], "expires": stamp(self.now + timedelta(days=2)), "approval": None, "deploy": None}
         r.update(kw)
-        path = self.data / folder / (rid + ".json")
-        path.write_text(json.dumps(r), encoding="utf-8")
-        return path
+        store = queue.Store(self.data)
+        store.write(r)
+        return (store.done if state in queue.DONE else store.queue) / (rid + ".json")
 
     # ---- reads ----
     def test_empty(self):
@@ -91,7 +92,7 @@ class ThronePluginTest(unittest.TestCase):
 
     def test_deploying_stages_from_the_log(self):
         rid = "20261021-090000-argus-ui-aaaaaaa"
-        self.rec(rid, state="deploying", folder="queue/.done")
+        self.rec(rid, state="deploying", deploy={"run_started": stamp(self.now)})
         (self.data / "log" / ("deploy-%s.log" % rid)).write_text(
             "zeus: 2026-10-21T09:00:01 deploying you/argus-ui 4.9.0 (aaaaaaa)\nzeus: 2026-10-21T09:00:02 checked out aaaaaaa (detached) in ~/src/argus-ui\n"
             "zeus: 2026-10-21T09:00:03 running scripts/deploy.sh --no-pull\nbuilding...\n", encoding="utf-8")
@@ -100,6 +101,40 @@ class ThronePluginTest(unittest.TestCase):
                          [("fetch", "done"), ("checkout", "done"), ("build", "now"), ("install", "todo"), ("health", "todo")])
         self.assertIn("building...", s["deploying"][0]["tail"])
         self.assertEqual(s["history"], [], "a running deploy is not history yet")
+
+    def test_the_page_and_zeus_status_agree_on_what_runs(self):
+        """One rule in two files (the plugin is installed on its own): approved or deploying, and the run is alive."""
+        ago = lambda **kw: stamp(self.now - timedelta(**kw))
+        for i, (state, run, alive) in enumerate((
+                ("approved", None, True), ("approved", {"started": True, "at": ago(seconds=5)}, True),
+                ("approved", {"started": False, "error": "no systemd", "at": ago(seconds=5)}, False),
+                ("approved", {"started": True, "at": ago(hours=1)}, False), ("deploying", {"run_started": ago(seconds=5)}, True),
+                ("deploying", {"run_started": ago(hours=1)}, False), ("deploying", {}, False), ("deploying", {"run_started": 7}, False))):
+            path = self.rec("20261021-090000-argus-ui-aaaaaaa", state=state, deploy=run, version="4.9.%d" % i,
+                            approval={"at": ago(seconds=9)} if run is None else None)
+            before = path.read_bytes()
+            for held in (False, True):
+                page = self.p.snapshot(self.now)
+                if held:
+                    with queue.Lock(self.data / "lock"):
+                        page, doc = self.p.snapshot(self.now), commands.status(queue.Store(self.data), None, self.now)
+                    alive = (run or {}).get("started") is not False
+                else:
+                    doc = commands.status(queue.Store(self.data), None, self.now)
+                self.assertEqual([len(page["deploying"]), len(doc["deploying"])], [int(alive)] * 2, (state, run, held))
+                self.assertEqual([(r["state"], r["reason"]) for r in page["history"]], [(r["state"], r["reason"]) for r in doc["history"]])
+                self.assertEqual([r["state"] for r in page["history"]], [] if alive else ["failed"], (state, run, held))
+            self.assertEqual(path.read_bytes(), before, "a read writes nothing")
+
+    def test_repeat_requests_never_push_history_off_the_page(self):
+        self.rec("20261021-090000-argus-ui-aaaaaaa", state="failed", reason="the build failed")
+        self.rec("20261020-090000-argus-ui-aaaaaaa", state="refused", reason="already waiting as x; nothing was fetched")
+        for i in range(90):
+            self.rec("20261022-0900%02d-argus-ui-aaaaaaa-%d" % (i % 60, i), state="refused", reason="already installed", repeat="installed")
+        s = self.p.snapshot(self.now)
+        self.assertEqual([r["reason"] for r in s["history"]], ["the build failed", "already waiting as x; nothing was fetched"],
+                         "a record from before 0.8.3 has no `repeat`: it stays an ordinary row")
+        self.assertEqual((len(s["repeats"]), {r["repeat"] for r in s["repeats"]}), (60, {"installed"}))
 
     def test_stages_when_it_ended(self):
         lines = ["zeus: t deploying", "zeus: t checked out", "zeus: t running scripts/deploy.sh --no-pull", "ZEUS_STAGE=install"]
@@ -121,7 +156,7 @@ class ThronePluginTest(unittest.TestCase):
 
     def test_history_marks_logs_and_alert(self):
         rid = "20261021-090000-argus-ui-aaaaaaa"
-        self.rec(rid, state="failed", folder="queue/.done", reason="build failed")
+        self.rec(rid, state="failed", reason="build failed")
         (self.data / "log" / ("deploy-%s.log" % rid)).write_text("zeus: t deploying\n", encoding="utf-8")
         (self.tmp / "alert.json").write_text(json.dumps({"job": "zeus-deploy", "level": "warn", "message": "argus-ui 4.9.0 failed before the install"}), encoding="utf-8")
         s = self.p.snapshot(self.now)
@@ -140,7 +175,7 @@ class ThronePluginTest(unittest.TestCase):
     def test_log_endpoint(self):
         self.assertEqual(self.p.get("log", {"id": ["../../etc/passwd"]}, Ctx())[0], 400)
         rid = "20261021-090000-argus-ui-aaaaaaa"
-        self.rec(rid, state="deployed", folder="queue/.done")
+        self.rec(rid, state="deployed")
         (self.data / "log" / ("deploy-%s.log" % rid)).write_text("".join("line %d\n" % i for i in range(200)), encoding="utf-8")
         code, doc = self.p.get("log", {"id": [rid]}, Ctx())
         self.assertEqual((code, len(doc["lines"]), doc["lines"][-1], doc["state"]), (200, 80, "line 199", "deployed"))
@@ -474,7 +509,7 @@ class ThronePluginTest(unittest.TestCase):
         d = s["deployed"][0]
         self.assertEqual((d["repo"], d["kind"], d["deployed"]["version"], d["previous"]["version"], d["running"], d["drift"]),
                          ("you/argus-ui", "git", "4.33.0", "4.32.0", None, "unknown"))
-        for k in ("at", "line", "asks", "asked", "waiting", "deploying", "deployed", "history", "alert"):
+        for k in ("at", "line", "asks", "asked", "waiting", "deploying", "deployed", "history", "repeats", "alert"):
             self.assertIn(k, s)
         self.assertEqual(set(self.p.summary()) - {"stale"}, {"asks", "deploys", "needs_you", "line"})
 
