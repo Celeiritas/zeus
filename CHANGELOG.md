@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.2 – 2026-12-24
+The key page (Z4), what the owner sees on the phone. Still nothing is installed and nothing runs on a server.
+- **`root/page/`**: the list with the last runs, the question before the fingerprint, the run and its check-in, put back, refused, a server that does not answer, the check of every key, and the first registration. `docs/key-page/` has pictures.
+- **It signs only what it asked for itself.** The gate's answer is checked against the page's own list, address and clock, and against the last try this phone signed. The button works only after its words were on screen for a second.
+- **`tests/page/run.sh`** drives every screen in Chromium with a virtual fingerprint reader, against the real gate, runner and scripts.
+
 ## 0.9.1 – 2026-12-24
 The owner's commands for root actions (Z2c, zeus-root 0.2.1). Still nothing is installed and nothing runs on a server.
 - **`zeus-root enroll`** registers the phone's keys at the terminal of {{PC}}: a 10-minute window, a pairing code, one key per action, and two typed questions (is this your phone; does it show these five words). Nothing is written before both yeses, and no pipe can answer them.
