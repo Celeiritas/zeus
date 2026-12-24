@@ -185,7 +185,7 @@ async function decent(name) {
     const bad = await page.evaluate(() => {
       const out = [];
       if (document.documentElement.scrollWidth > document.documentElement.clientWidth) out.push("scrolls sideways");
-      for (const e of document.querySelectorAll("button,input,a")) { const r = e.getBoundingClientRect(); if (r.height < 44 || r.width < 44) out.push("small target: " + e.textContent); }
+      for (const e of document.querySelectorAll("button,input,a,summary")) { const r = e.getBoundingClientRect(); if (r.height < 44 || r.width < 44) out.push("small target: " + e.textContent); }
       const lum = (c) => { const v = c.match(/[\d.]+/g).slice(0, 3).map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; }); return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; };
       for (const e of document.querySelectorAll("main *")) {
         if (![...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim())) continue;
@@ -221,12 +221,16 @@ async function register() {
   await screen("setup");
   await page.getByLabel("Pairing code").fill("999 999" === code ? "999 998" : "999 999");
   await main().click();
-  await shows("Now look at the PC");
+  await shows("Finish at the PC");
   await desk("the pairing code is wrong");
-  await press("the code is wrong");
+  await page.keyboard.press("Tab");                        // the keyboard's way: Check the keys, then Something wrong?
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  await screen("setup-wrong");
+  await press("Type the code again");
   await page.getByLabel("Pairing code").fill(code);
   await press("Go on");
-  await shows("Now look at the PC");
+  await shows("Finish at the PC");
   assert.deepEqual([...new Set(await page.evaluate(() => window.madeWith))],
     ['{"authenticatorAttachment":"platform","residentKey":"required","userVerification":"required"}']);
   await store(await page.evaluate(() => window.madeFor));

@@ -504,11 +504,15 @@ async function loadWords() {
 }
 
 function compare(words, wrongCode) {
-  show("Now look at the PC", h("p", {}, "The PC first asks whether this is your phone. Then it asks for these five words. Type them there, in this order:"),
-    h("p", { class: "card words" }, words.join(" ")),
-    h("p", {}, "The PC says they do not match, though you typed them right? Then stop, and do not try again before you know why."),
-    h("p", { class: "quiet" }, "When the PC says “Registered”, check the keys here."),
-    button("Check the keys", checkKeys, "main", "key"), button("The PC says that the code is wrong", wrongCode));
+  show("Finish at the PC", h("ol", { class: "todo" },
+    h("li", {}, h("p", {}, "The PC asks: is this your phone? Type ", h("b", {}, "yes"), " there.")),
+    h("li", {}, h("p", {}, "Type these five words there:"), h("p", { class: "card words" }, words.join(" "))),
+    h("li", {}, h("p", {}, "Wait until the PC says “Registered”. Then press this:"), button("Check the keys", checkKeys, "main", "key"))),
+  h("details", {}, h("summary", {}, "Something wrong?"),
+    h("h2", {}, "The PC says that the code is wrong"), h("p", {}, "You mistyped the 6 digits. Your fingerprints are kept."),
+    button("Type the code again", wrongCode),
+    h("h2", {}, "The PC says that the words did not match"), h("p", {}, "A typing slip? You have three tries. If you typed them right, "
+      + "the server did not get the keys this phone made. Stop, and do not try again before you know why.")));
 }
 
 // --- the rules of the page itself ------------------------------------------------------------------------------------

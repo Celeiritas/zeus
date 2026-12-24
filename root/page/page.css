@@ -37,3 +37,9 @@ svg{width:1.5rem;height:1.5rem;flex:none;fill:none;stroke:currentColor;stroke-wi
 .note{min-height:3em}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 @media (forced-colors:active){button.main{border:2px solid}}
+.todo{list-style:decimal;padding-left:1.75rem;display:grid;gap:1.25rem}
+.todo li>*+*{margin-top:.5rem}
+.todo li::marker{font-weight:600}
+summary{min-height:2.75rem;padding:.625rem 0;cursor:pointer;font-weight:600}
+details>*+*{margin-top:.5rem}
+details>h2{margin-top:1.5rem}
