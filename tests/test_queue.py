@@ -380,6 +380,90 @@ class QueueTest(unittest.TestCase):
         self.assertFalse((self.store.queue / (old["id"] + ".json")).exists())
         self.assertEqual([r["id"] for r in self.store.pending()], [new["id"]])
 
+    def test_an_older_commit_never_replaces_a_newer_request(self):
+        """Messages are read by name, so by commit: the older one can come last. Only the newest commit asks."""
+        old, new = self.remote.commit("4.9.0"), self.remote.commit("4.10.0")
+        for i, state in enumerate(queue.WAITING):
+            now = NOW + timedelta(days=4 * i)
+            self.message(new, version="4.10.0", seen=now).rename(self.store.requests / "app-1.json")
+            newer = self.run_queue(now=now)[0][0]
+            self.store.write(dict(newer, state=state))
+            self.message(old, seen=now).rename(self.store.requests / "app-2.json")
+            rec = self.run_queue(now=now + timedelta(minutes=1))[0][0]
+            self.assertEqual((rec["state"], rec["reason"], rec["superseded_by"]["id"]), ("superseded", "replaced by 4.10.0", newer["id"]))
+            self.assertEqual([(r["id"], r["state"]) for r in self.store.pending(queue.WAITING)], [(newer["id"], state)])
+
+    def during_the_fetch(self, what):
+        """Run what() once, while the first admission fetches."""
+        real, done = queue.Fetch.run, []
+
+        def run(fetch):
+            if not done:
+                done.append(1)
+                what()
+            return real(fetch)
+        return mock.patch.object(queue.Fetch, "run", run)
+
+    def test_a_slow_fetch_of_an_older_commit_does_not_replace_the_newer_request(self):
+        old, new = self.remote.commit("4.9.0"), self.remote.commit("4.10.0")
+        msg = {"type": "deploy-request", "repo": "you/app", "sha": new, "version": "4.10.0", "seen": queue.stamp(NOW)}
+        self.message(old)
+        with self.during_the_fetch(lambda: queue.admit(self.store, self.cfg, msg, NOW)):
+            rec = self.run_queue()[0][0]
+        self.assertEqual((rec["sha"], rec["state"]), (old, "superseded"))
+        self.assertEqual([r["sha"] for r in self.store.pending()], [new])
+
+    def test_no_card_for_what_a_running_deploy_installs_or_replaces(self):
+        old, new = self.remote.commit("4.9.0"), self.remote.commit("4.9.1")
+        self.message(new, version="4.9.1")
+        card = self.run_queue()[0][0]
+        for state in queue.RUNNING:
+            self.store.write(dict(card, state=state, deploy={"run_started": queue.stamp(NOW)}))
+            self.message(new, version="4.9.1")
+            rec = self.run_queue(now=NOW + timedelta(seconds=30))[0][0]
+            self.assertEqual((rec["state"], rec["reason"], rec["repeat"]), ("refused", "already deploying as " + card["id"], "deploying"))
+            self.message(old)
+            rec = self.run_queue(now=NOW + timedelta(seconds=40))[0][0]
+            self.assertEqual((rec["state"], rec["reason"]), ("superseded", "replaced by 4.9.1"), "it would undo 4.9.1")
+            self.assertEqual(self.store.pending(queue.WAITING), [])
+        self.message(new, version="4.9.1")                     # nobody holds the lock any more: that run was cut off
+        self.assertEqual(self.run_queue(now=NOW + timedelta(hours=1))[0][0]["state"], "pending")
+
+    def test_a_newer_commit_still_asks_during_a_deploy(self):
+        self.message(self.remote.commit("4.9.0"))
+        card = self.run_queue()[0][0]
+        self.store.write(dict(card, state="deploying", deploy={"run_started": queue.stamp(NOW)}))
+        self.message(self.remote.commit("4.9.1"), version="4.9.1")
+        self.assertEqual(self.run_queue(now=NOW + timedelta(seconds=30))[0][0]["state"], "pending")
+        self.assertEqual(self.store.read(card["id"])["state"], "deploying")
+
+    def test_a_message_that_cannot_be_kept_does_not_stop_the_ones_behind_it(self):
+        sha = self.remote.commit("4.9.0")
+        self.message(sha).rename(self.store.requests / "app-9.json")
+        self.message(sha, seen=None).rename(self.store.requests / "app-1.json")
+        for name, change in (("app-1.json", {"seen": "9999-12-31T23:00:00+00:00"}), ("app-2.json", {"subject": "\ud800"})):
+            msg = json.loads((self.store.requests / "app-9.json").read_text())
+            (self.store.requests / name).write_text(json.dumps(dict(msg, **change)))
+        (self.store.requests / "app-3.json").write_text("[" * 60000)
+        recs, out = self.run_queue()
+        self.assertEqual([r["state"] for r in recs], ["refused", "refused", "refused", "pending"])
+        self.assertIn("app-1.json: it cannot be kept as a record", recs[0]["reason"])
+
+    def test_a_request_only_moves_along_the_table(self):
+        self.message(self.remote.commit("4.9.0"))
+        rec = self.run_queue()[0][0]
+        for now, to, allowed in (("pending", "approved", True), ("held", "declined", True), ("held", "pending", True),
+                                 ("pending", "deploying", False), ("approved", "approved", False), ("approved", "superseded", False),
+                                 ("deploying", "failed", True), ("deploying", "pending", False), ("declined", "approved", False),
+                                 ("superseded", "pending", False), ("failed", "approved", False)):
+            self.store.write(dict(rec, state=now))
+            if allowed:
+                self.store.advance(dict(rec, state=to))
+            else:
+                with self.assertRaises(queue.Moved):
+                    self.store.advance(dict(rec, state=to))
+            self.assertEqual(self.store.read(rec["id"])["state"], to if allowed else now, (now, to))
+
     def test_a_refused_newer_commit_does_not_supersede(self):
         first = self.remote.commit("4.9.0")
         self.message(first)

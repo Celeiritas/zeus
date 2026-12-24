@@ -200,10 +200,6 @@ def request(store, cfg, key, version, sha, tests=None, now=None, out=None):
     previous = ((store.deployed(key) or {}).get("deployed") or {}).get("sha")
     rec = _record(None, key, version, sha, tests, now, cfg, previous)
 
-    def write():                                # its id is free only while the lock is held
-        rec["id"] = store.new_id(key.split("/")[-1], sha[:7], now)
-        store.write(rec)
-
     def waits():
         """The request that waits for this very pack, or None; call it with the store's lock held."""
         queue.expire(store, now)
@@ -212,8 +208,9 @@ def request(store, cfg, key, version, sha, tests=None, now=None, out=None):
 
     def refuse(why, **more):
         rec.update(more, state="refused", reason=why)
-        with store.lock():
-            write()
+        with store.lock():                      # an id is free only while the lock is held
+            rec["id"] = store.new_id(key.split("/")[-1], sha[:7], now)
+            store.write(rec)
         out(queue.line(rec))
         return 1, rec
 
@@ -261,12 +258,12 @@ def request(store, cfg, key, version, sha, tests=None, now=None, out=None):
     with store.lock():                          # the same request may have come in while the pack was read
         twin = waits()
         if not twin:
-            write()
-            queue.supersede(store, rec)
+            rec["id"] = store.new_id(key.split("/")[-1], sha[:7], now)
+            rec = queue.place(store, fetch, rec, now)
     if twin:
         return refuse("already waiting as %s" % twin["id"], repeat="waiting")
     out(queue.line(rec))
-    return 0, rec
+    return 0 if rec["state"] == queue.PENDING else 1, rec
 
 
 # ---- the checks at the hold and before the install --------------------------------------------------------------------

@@ -21,6 +21,11 @@ RUNNING = ("approved", "deploying")
 START_S = 120                      # after the yes, a deploy-run may take this long to start and take the lock
 # Terminal states live in queue/.done/ (never deleted); waiting and running records sit in queue/ itself.
 DONE = ("refused", "superseded", "expired", "declined", "deployed", "failed", "rolled-back")
+# The life of a request: which state may follow which. Every change of a record that exists goes through Store.advance(),
+# so what ended stays ended, and one yes is one deploy.
+_WAITS = ("pending", "held", "approved", "declined", "refused", "superseded", "expired")
+NEXT = {"pending": _WAITS, "held": _WAITS, "approved": ("deploying",), "deploying": ("deployed", "failed", "rolled-back")}
+CUT_OFF = "the deploy was cut off before it ended"
 MESSAGE_MAX = 64 * 1024
 STAGED_ONLY = ("%s is a staged-pack repository: its deploys come only from a pack staged on the server and "
                "`zeus stage-request` (docs/design.md §15); nothing was fetched")
@@ -93,6 +98,13 @@ def lock_held(path):
 
 
 # ---- the store -------------------------------------------------------------------------------------------------------
+class Moved(Exception):
+    """The record is not any more in a state that allows the change; .state is the one it has now."""
+    def __init__(self, state):
+        super().__init__("it is %s now" % state)
+        self.state = state
+
+
 class Store:
     """queue/<id>.json (waiting or running) and queue/.done/<id>.json (terminal) under the data folder."""
     def __init__(self, data=None):
@@ -103,7 +115,8 @@ class Store:
         self.mirrors = self.data / "mirrors"
 
     def lock(self):
-        """Held while a request is admitted, so nothing changes between the check and the write. Never over a fetch."""
+        """Held from the check to the write, for every change of a waiting or running record. Never over a fetch, a typed
+        yes or Janus: the queue would stop for as long as they take. It does not nest."""
         return Lock(self.data / "queue.lock")
 
     def make_folders(self):
@@ -111,7 +124,8 @@ class Store:
             p.mkdir(parents=True, exist_ok=True)
 
     def write(self, rec):
-        """Write a record where its state says it lives, atomically, and remove it from the other folder."""
+        """Write a record where its state says it lives, atomically, and remove it from the other folder. For a new record;
+        one that exists changes through advance() or note()."""
         here, there = (self.done, self.queue) if rec["state"] in DONE else (self.queue, self.done)
         tmp = here / (rec["id"] + ".json.tmp")
         tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
@@ -128,6 +142,24 @@ class Store:
             if p.is_file():
                 return json.loads(p.read_text(encoding="utf-8"))
         return None
+
+    def check(self, id, to):
+        """Raises Moved unless the record, as it is on disk now, may become `to`. Call it with the lock held."""
+        state = (self.read(id) or {}).get("state")
+        if to not in NEXT.get(state, ()):
+            raise Moved(state)
+
+    def advance(self, rec):
+        """Write your copy of a record with its new state, if the one on disk may still change that way (else Moved).
+        Call it with the lock held."""
+        self.check(rec["id"], rec["state"])
+        return self.write(rec)
+
+    def note(self, rec):
+        """Write your copy with something added and the state unchanged; nothing when the record has moved on."""
+        with self.lock():
+            if (self.read(rec["id"]) or {}).get("state") == rec["state"]:
+                self.write(rec)
 
     def pending(self, states=("pending",)):
         """The records in queue/ in those states, newest first (by id, which starts with the time). WAITING adds held
@@ -206,9 +238,9 @@ def run_ended(rec, now, held):
         return "approved, but the deploy did not start: %s" % run.get("error")
     approval = rec.get("approval") if isinstance(rec.get("approval"), dict) else {}
     began = parse_time(run.get("run_started") or run.get("at") or approval.get("at"))
-    if held or (began and now - began < timedelta(seconds=START_S)):
+    if held or (began and abs(now - began) < timedelta(seconds=START_S)):      # abs: a clock set back is no sign of life
         return None
-    return "the deploy was cut off before it ended" if rec["state"] == "deploying" else "approved, but the deploy never ran"
+    return CUT_OFF if rec["state"] == "deploying" else "approved, but the deploy never ran"
 
 
 # ---- git, the one place it is called -------------------------------------------------------------------------------
@@ -274,6 +306,10 @@ class Fetch:
         code, out, err = git(["merge-base", "--is-ancestor", sha, "origin/" + config.BRANCH], cwd=self.where)
         return code == 0
 
+    def older(self, sha, other):
+        """Is sha an earlier commit on the way to other?"""
+        return sha != other and git(["merge-base", "--is-ancestor", sha, other], cwd=self.where)[0] == 0
+
     def changed(self, previous, sha):
         """(files, paths) changed between previous and sha; previous..sha when previous is known, else the commit's own
         change. None when git cannot say."""
@@ -334,14 +370,19 @@ def process(store, cfg, now=None, out=None):
     for path in sorted(store.requests.iterdir()):
         if not path.is_file():
             continue
-        rec = one(store, cfg, path, now, out)
+        try:
+            rec = one(store, cfg, path, now, out)
+        except (ValueError, OverflowError, RecursionError) as e:       # a date or a text no record can hold; the next ones wait
+            rec = store.write(_record(store.new_id("request", "nosha", now), None, now, cfg, state="refused",
+                                      reason="%s: it cannot be kept as a record (%s)" % (ascii(path.name)[1:-1], type(e).__name__)))
         written.append(rec)
         try:
             path.unlink()
         except OSError as e:
             out("warning: %s stays in requests/ (%s); zeus-queue.path will fire again" % (path.name, e.strerror))
         out(line(rec))
-    expire(store, now, out)
+    with store.lock():
+        expire(store, now, out)
     return written
 
 
@@ -381,6 +422,9 @@ def refusal(store, cfg, msg, now, again=False, out=None):
     for older in waiting:
         if older["sha"] == sha:
             return "already waiting as %s" % older["id"], "waiting"
+    for run in store.runs(now)[0]:
+        if run["repo"] == key and run["sha"] == sha:
+            return "already deploying as %s" % run["id"], "deploying"
     if not again and deploy.installed(store, repo, sha):
         return INSTALLED, "installed"
     return None, None
@@ -428,23 +472,28 @@ def admit(store, cfg, msg, now, name="request", again=False, out=None):
     with store.lock():
         if not why:
             why, repeat = refusal(store, cfg, msg, now, again, out)
-        rec = record(state="refused", reason=why, repeat=repeat) if why else record()
-        rec.update(facts)
-        store.write(rec)
-        if not why:
-            supersede(store, rec)
-        return rec
+        rec = dict(record(state="refused", reason=why, repeat=repeat) if why else record(), **facts)
+        return store.write(rec) if why else place(store, fetch, rec, now)
 
 
-def supersede(store, rec):
-    """The new request takes the place of the ones that wait for the same repository. The new record is written first:
-    a crash in between leaves two cards, never none."""
-    for older in store.pending(WAITING):
-        if older["repo"] == rec["repo"] and older["id"] != rec["id"]:
-            older["state"] = "superseded"
-            older["superseded_by"] = {"id": rec["id"], "version": rec["version"], "sha": rec["sha"]}
-            older["reason"] = "replaced by %s" % (rec["version"] or rec["sha"][:7])
-            store.write(older)
+def place(store, fetch, rec, now):
+    """Write a request that passed every check; call it with the lock held. Per repository only the newest commit asks:
+    this one takes the place of those that wait, unless it is older than one that waits or is being installed. Then it is
+    the one that was replaced. The new record is written first: a crash in between leaves two cards, never none."""
+    waiting = [r for r in store.pending(WAITING) if r["repo"] == rec["repo"]]
+    running = [r for r in store.runs(now)[0] if r["repo"] == rec["repo"]]
+    newer = next((r for r in waiting + running if fetch.older(rec["sha"], r["sha"])), None)
+    if newer:
+        return store.write(_replaced(rec, newer))
+    store.write(rec)
+    for r in waiting:
+        store.advance(_replaced(r, rec))
+    return rec
+
+
+def _replaced(rec, by):
+    return dict(rec, state="superseded", superseded_by={"id": by["id"], "version": by["version"], "sha": by["sha"]},
+                reason="replaced by %s" % (by["version"] or by["sha"][:7]))
 
 
 def _record(rid, msg, now, cfg, state=PENDING, reason=None, repeat=None):
@@ -460,12 +509,13 @@ def _record(rid, msg, now, cfg, state=PENDING, reason=None, repeat=None):
     if reason:
         rec["reason"] = reason
     if repeat:
-        rec["repeat"] = repeat                  # "installed" or "waiting": nothing was asked and nothing went wrong
+        rec["repeat"] = repeat                  # "installed", "waiting" or "deploying": nothing to ask, nothing wrong
     return rec
 
 
 def expire(store, now=None, out=None):
-    """Pending records past their expiry become expired (enforced here and at approval time; no timer)."""
+    """Waiting records past their expiry become expired (enforced here and at approval time; no timer). Call it with the
+    store's lock held."""
     now = now or now_local()
     gone = []
     for rec in store.pending(WAITING):
@@ -473,7 +523,7 @@ def expire(store, now=None, out=None):
         if t is not None and now >= t:
             rec["state"] = "expired"
             rec["reason"] = "expired %s" % rec["expires"]
-            store.write(rec)
+            store.advance(rec)
             gone.append(rec)
             if out:
                 out(line(rec))
@@ -481,9 +531,10 @@ def expire(store, now=None, out=None):
 
 
 def listing(store, now=None):
-    """The queue as the page and `zeus status` see it: expiry applied first, then pending newest first."""
-    expire(store, now)
-    return store.pending()
+    """What needs the owner's yes, for `zeus status`: expiry applied first, then the waiting ones (held too), newest first."""
+    with store.lock():
+        expire(store, now)
+    return store.pending(WAITING)
 
 
 def line(rec):

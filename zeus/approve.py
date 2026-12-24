@@ -119,17 +119,36 @@ def approve(store, cfg, rid, sha, user, ip, now=None, via="elaia", out=None, con
     """The approval. Returns the exit status: 0 approved and the deploy started · 1 refused or held (the reason was
     printed and, for Janus's verdicts, kept on the record). Over ssh, user is None (Janus takes it from whois), sha may
     be None (the record's, shown in the prompt), and confirm(rec) asks for the typed yes after the on-main re-check and
-    before Janus is asked."""
+    before Janus is asked. What Zeus read at the start is only his copy: the queue goes on while he fetches, asks and
+    waits for Janus, so every write goes through Store.advance() and stops when the request was closed meanwhile."""
     now = now or queue.now_local()
     out = out or (lambda s: None)
-    queue.expire(store, now)
+    with store.lock():
+        queue.expire(store, now)
     rec = store.read(rid)
+
+    def moved(state):
+        out("zeus approve: %s is %s, not pending; an approval is for one commit, once." % (rid, state))
+        return 1
+
+    def advance(state, reason):
+        """The record's next state; False, and said, when it was closed meanwhile."""
+        rec.update(state=state, reason=reason)
+        if not reason:
+            del rec["reason"]
+        try:
+            with store.lock():
+                store.advance(rec)
+        except queue.Moved as e:
+            moved(e.state)
+            return False
+        return True
+
     if rec is None:
         out("zeus approve: no request %s." % rid)
         return 1
-    if rec["state"] not in (queue.PENDING, HELD):
-        out("zeus approve: %s is %s, not pending; an approval is for one commit, once." % (rid, rec["state"]))
-        return 1
+    if rec["state"] not in queue.WAITING:
+        return moved(rec["state"])
     if sha is None and via == "ssh":
         sha = rec["sha"]
     if not isinstance(sha, str) or sha != rec["sha"]:
@@ -145,26 +164,21 @@ def approve(store, cfg, rid, sha, user, ip, now=None, via="elaia", out=None, con
         return 1
     rec["verified"] = {"on_main": fetch.on_main(sha), "at": queue.stamp(queue.now_local())}
     if not rec["verified"]["on_main"]:
-        rec["state"], rec["reason"] = "refused", ("commit %s is no longer on %s of %s; a newer main needs its own "
-                                                  "request" % (sha[:7], config.BRANCH, rec["repo"]))
-        store.write(rec)
-        out("zeus approve: " + rec["reason"])
+        if advance("refused", "commit %s is no longer on %s of %s; a newer main needs its own request"
+                   % (sha[:7], config.BRANCH, rec["repo"])):
+            out("zeus approve: " + rec["reason"])
         return 1
     repo = cfg.repos[rec["repo"]]
     if (rec.get("kind") == config.STAGED) != repo.staged:
-        rec["state"], rec["reason"] = "refused", ("%s changed kind in repos.json since this request; a new request is "
-                                                  "needed" % rec["repo"])
-        store.write(rec)
-        out("zeus approve: " + rec["reason"])
+        if advance("refused", "%s changed kind in repos.json since this request; a new request is needed" % rec["repo"]):
+            out("zeus approve: " + rec["reason"])
         return 1
     if repo.staged:                 # design §15.4: the pack is still exactly the one the request recorded
         try:
             staged.verify(rec, repo)
         except staged.Refused as e:
-            rec["state"], rec["reason"] = "refused", ("%s; nothing was approved. Stage the pack again and run zeus "
-                                                      "stage-request" % e)
-            store.write(rec)
-            out("zeus approve: " + rec["reason"])
+            if advance("refused", "%s; nothing was approved. Stage the pack again and run zeus stage-request" % e):
+                out("zeus approve: " + rec["reason"])
             return 1
     if confirm is not None and not confirm(rec):
         out("zeus approve: cancelled; nothing was approved.")
@@ -174,15 +188,12 @@ def approve(store, cfg, rid, sha, user, ip, now=None, via="elaia", out=None, con
     janus = Janus(request).run()
     rec["janus"] = {"verdict": janus.verdict, "reasons": janus.reasons, "at": queue.stamp(now), "user": user, "ip": ip}
     if janus.verdict == "refused":
-        if rec["state"] == HELD:
-            rec["state"] = queue.PENDING
-        store.write(rec)
-        out("zeus approve: Janus refused: " + "; ".join(janus.reasons))
+        if advance(queue.PENDING, None):
+            out("zeus approve: Janus refused: " + "; ".join(janus.reasons))
         return 1
     if janus.verdict == "failed":
-        rec["state"] = HELD
-        rec["reason"] = "held: " + "; ".join(janus.reasons)
-        store.write(rec)
+        if not advance(HELD, "held: " + "; ".join(janus.reasons)):
+            return 1
         alert.raise_("zeus-approve", "alert", "%s %s: Janus could not verify the approval (%s); the request is held"
                     % (rec["repo"].split("/")[-1], rec["version"] or sha[:7], "; ".join(janus.reasons)), now)
         out("zeus approve: held, Janus failed: " + "; ".join(janus.reasons))
@@ -195,24 +206,28 @@ def approve(store, cfg, rid, sha, user, ip, now=None, via="elaia", out=None, con
     if repo.staged:
         line.update(kind=config.STAGED, pack={"sha256": rec["pack"]["sha256"], "size": rec["pack"]["size"]})
     try:
-        entry = log.append(store, line, when=now)
+        with store.lock():                      # one step: still waiting, the signed line, approved
+            store.check(rid, "approved")
+            entry = log.append(store, line, when=now)
+            rec["state"] = "approved"
+            rec.pop("reason", None)
+            rec["approval"] = {"decision": "approved", "by": by, "at": entry["t"], "janus": "allowed", "sig": entry["sig"]}
+            store.advance(rec)
+    except queue.Moved as e:
+        return moved(e.state)
     except log.LogError as e:
         out("zeus approve: " + str(e))
         return 1
-    rec["state"] = "approved"
-    rec.pop("reason", None)
-    rec["approval"] = {"decision": "approved", "by": by, "at": entry["t"], "janus": "allowed", "sig": entry["sig"]}
-    store.write(rec)
     ok, text = start_deploy(rid)
     if not ok:
         rec["deploy"] = {"started": False, "error": text, "at": queue.stamp(queue.now_local())}
-        store.write(rec)
+        store.note(rec)
         alert.raise_("zeus-approve", "alert", "%s %s was approved but the deploy could not be started: %s"
                     % (rec["repo"].split("/")[-1], rec["version"] or sha[:7], text), now)
         out("zeus approve: approved and logged, but the deploy did not start: %s" % text)
         return 1
     rec["deploy"] = {"started": True, "unit": text, "at": queue.stamp(queue.now_local())}
-    store.write(rec)
+    store.note(rec)                             # nothing when deploy-run was faster: the record is his from then on
     out("%s: approved (%s %s) %s; deploying as %s" % (rid, rec["repo"], rec["version"] or sha[:7], by_words(by), text))
     return 0
 

@@ -227,6 +227,23 @@ class StageRequestTest(StagedBase):
         self.assertEqual((old["state"], old["reason"]), ("superseded", "replaced by 1.1.0"))
         self.assertEqual(self.store.read(second["id"])["state"], "pending")
 
+    def test_an_older_pack_never_replaces_a_newer_request(self):
+        old, new = self.commit("1.0.0"), self.commit("1.1.0")
+        self.pack("1.0.0", old), self.pack("1.1.0", new)
+        real, inner = queue.Fetch.run, []
+
+        def run(fetch):                                        # the newer one asks while the older one's fetch is slow
+            if not inner:
+                inner.append(None)
+                inner[0] = self.ask("1.1.0", new)[1]
+            return real(fetch)
+        with mock.patch.object(queue.Fetch, "run", run):
+            code, rec = self.ask("1.0.0", old)
+        self.assertEqual((code, rec["state"], rec["reason"]), (1, "superseded", "replaced by 1.1.0"))
+        code, rec = self.ask("1.0.0", old, now=NOW + timedelta(minutes=1))       # or simply comes later
+        self.assertEqual((code, rec["state"]), (1, "superseded"))
+        self.assertEqual([r["id"] for r in self.store.pending()], [inner[0]["id"]])
+
     def test_an_expired_request_for_a_pack_does_not_stop_a_new_one(self):
         sha, first = self.staged_ok("1.0.0")
         later = NOW + timedelta(hours=73)

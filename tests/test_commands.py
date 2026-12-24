@@ -261,6 +261,16 @@ class CommandsTest(unittest.TestCase):
                                     % rec["id"]])
         self.assertEqual(len(log.entries(self.store)), 1, "no second line")
 
+    def test_a_held_request_is_listed_and_can_be_declined(self):
+        """Janus could not answer: it still needs the owner, and Decline is on its card."""
+        sha, rec = self.pending_one()
+        self.store.write(dict(rec, state="held", reason="held: tailscale whois failed"))
+        doc = commands.status(self.store, self.cfg, now=NOW)
+        self.assertEqual(([r["state"] for r in doc["queue"]], doc["line"]), (["held"], "1 deploy waiting"))
+        self.assertIn("  waiting   %s: held" % rec["id"], commands.text(doc))
+        self.assertEqual(commands.decline(self.store, rec["id"], "not-now", now=NOW, out=self.out.append), 0, self.out)
+        self.assertEqual(self.store.read(rec["id"])["state"], "declined")
+
     def test_decline_an_expired_request_is_refused(self):
         sha, rec = self.pending_one()
         self.out = []

@@ -82,34 +82,36 @@ def request(store, cfg, repo_key, now=None, out=None, again=False):
 
 
 def decline(store, rid, reason, user=None, ip=None, now=None, out=None):
-    """pending → declined with a signed line in the approvals log and no Janus call. Returns the exit status."""
+    """A waiting request (pending or held) → declined, with a signed line in the approvals log and no Janus call. Returns
+    the exit status."""
     now = now or queue.now_local()
     out = out or (lambda s: None)
     if not REASON.match(reason or ""):
         out("zeus decline: the reason is one word of lowercase letters, digits and dashes (e.g. not-now), not %r." % reason)
         return 2
-    queue.expire(store, now)
-    rec = store.read(rid)
-    if rec is None:
-        out("zeus decline: no request %s." % rid)
-        return 1
-    if rec["state"] != queue.PENDING:
-        out("zeus decline: %s is %s, not pending; only a waiting request can be declined." % (rid, rec["state"]))
-        return 1
     by = {"user": user or getpass.getuser(), "via": "elaia" if user else "ssh"}
     if ip:
         by["ip"] = ip
-    try:
-        entry = log.append(store, {"t": queue.stamp(now), "id": rid, "action": "decline", "repo": rec["repo"],
-                                   "sha": rec["sha"], "version": rec["version"], "by": by, "reason": reason,
-                                   "janus": "not asked", "zeus": version()}, when=now)
-    except log.LogError as e:
-        out("zeus decline: " + str(e))
-        return 1
-    rec["state"] = "declined"
-    rec["reason"] = reason
-    rec["approval"] = {"decision": "declined", "by": by, "at": entry["t"], "reason": reason}
-    store.write(rec)
+    with store.lock():
+        queue.expire(store, now)
+        rec = store.read(rid)
+        if rec is None:
+            out("zeus decline: no request %s." % rid)
+            return 1
+        if rec["state"] not in queue.WAITING:
+            out("zeus decline: %s is %s, not pending; only a waiting request can be declined." % (rid, rec["state"]))
+            return 1
+        try:
+            entry = log.append(store, {"t": queue.stamp(now), "id": rid, "action": "decline", "repo": rec["repo"],
+                                       "sha": rec["sha"], "version": rec["version"], "by": by, "reason": reason,
+                                       "janus": "not asked", "zeus": version()}, when=now)
+        except log.LogError as e:
+            out("zeus decline: " + str(e))
+            return 1
+        rec["state"] = "declined"
+        rec["reason"] = reason
+        rec["approval"] = {"decision": "declined", "by": by, "at": entry["t"], "reason": reason}
+        store.advance(rec)
     out(queue.line(rec))
     return 0
 

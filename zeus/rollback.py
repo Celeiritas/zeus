@@ -85,7 +85,7 @@ def rollback(store, cfg, name, who, sha=None, now=None, out=None, confirm=None):
     store.write(rec)
     ok, text = approve.start_deploy(rid)
     rec["deploy"] = {"started": ok, "unit" if ok else "error": text, "at": queue.stamp(queue.now_local())}
-    store.write(rec)
+    store.note(rec)
     if not ok:
         alert.raise_("zeus-approve", "alert", "%s: the rollback was approved but could not be started: %s"
                      % (key.split("/")[-1], text), now)

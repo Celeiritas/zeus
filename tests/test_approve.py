@@ -212,7 +212,7 @@ class ApproveTest(ApproveBase):
         self.assertEqual(alert["message"], "app 4.9.0: Janus could not verify the approval (tailscale whois failed); the request is held")
         self.assertEqual(log.entries(self.store), [])
         self.assertEqual(self.runs(), [])
-        self.assertEqual(queue.listing(self.store, NOW), [], "a held record is not shown as waiting")
+        self.assertEqual([r["id"] for r in queue.listing(self.store, NOW)], [rec["id"]], "it still needs the owner's yes")
 
     def test_a_held_record_can_be_approved_once_janus_answers(self):
         sha, rec = self.pending()
@@ -251,6 +251,81 @@ class ApproveTest(ApproveBase):
             os.environ.pop("ZEUS_JANUS", None)
             self.assertEqual(approve.command("ZEUS_JANUS", "janus"), [str(local / "janus")])
             self.assertEqual(approve.command("ZEUS_NOPE", "no-such-program"), ["no-such-program"], "missing stays bare, so the error names it")
+
+    # what happens while Janus is asked: only the record as it is afterwards counts
+    def approve_while(self, rec, what, verdict="allowed"):
+        """Approve rec; what() happens after Zeus read the record and before Janus answers."""
+        real = approve.Janus.run
+
+        def run(janus):
+            with mock.patch.object(approve.Janus, "run", real):
+                what()
+            return real(janus)
+        with mock.patch.object(approve.Janus, "run", run), mock.patch.dict(os.environ, {"ZEUS_FAKE_JANUS": verdict}):
+            code = self.approve(rec["id"], rec["sha"])
+        return code, self.store.read(rec["id"])["state"], [e["action"] for _, _, e in log.entries(self.store)], len(self.runs())
+
+    def test_a_decline_while_janus_is_asked_wins(self):
+        for i, verdict in enumerate(("allowed", "refused", "failed")):
+            sha, rec = self.pending("4.9.%d" % i)
+            now = NOW + timedelta(minutes=2)
+            got = self.approve_while(rec, lambda: commands.decline(self.store, rec["id"], "no", now=now), verdict)
+            self.assertEqual(got, (1, "declined", ["decline"] * (i + 1), 0), verdict)
+            self.assertIn("is declined, not pending", self.out[-1])
+        self.assertFalse(self.alert.exists(), "nothing is held")
+
+    def test_a_newer_request_while_janus_is_asked_wins(self):
+        for i, verdict in enumerate(("allowed", "refused", "failed")):
+            sha, rec = self.pending("4.9.%d" % i)
+            got = self.approve_while(rec, lambda: self.pending("4.10.%d" % i), verdict)
+            self.assertEqual(got, (1, "superseded", [], 0), verdict)
+            self.assertEqual([r["version"] for r in self.store.pending(queue.WAITING)], ["4.10.%d" % i])
+
+    def test_two_approvals_at_once_are_one_yes_and_one_deploy(self):
+        sha, rec = self.pending()
+        got = self.approve_while(rec, lambda: self.approve(rec["id"], sha))
+        self.assertEqual(got, (1, "approved", ["deploy"], 1))
+
+    def test_a_refusal_never_brings_a_closed_request_back(self):
+        """The checks before Janus write too: main was rewritten, and meanwhile the owner declined."""
+        sha, rec = self.pending()
+        with mock.patch.object(queue.Fetch, "on_main", lambda f, s: commands.decline(self.store, rec["id"], "no", now=NOW) and False):
+            self.assertEqual(self.approve(rec["id"], sha), 1)
+        self.assertEqual(self.store.read(rec["id"])["state"], "declined")
+
+    def test_the_yes_is_written_under_the_lock_and_nothing_slow_is(self):
+        """A yes between the check and the write of a newer request would be lost; a lock over Janus would stop the queue."""
+        sha, rec = self.pending()
+        held, lock = {}, self.data / "queue.lock"
+
+        def note(name, real):
+            def f(*args, **kw):
+                held.setdefault(name, set()).add(queue.lock_held(lock))
+                return real(*args, **kw)
+            return f
+        with mock.patch.object(approve.Janus, "run", note("janus", approve.Janus.run)), \
+             mock.patch.object(queue.Fetch, "run", note("fetch", queue.Fetch.run)), \
+             mock.patch.object(approve, "start_deploy", note("start", approve.start_deploy)), \
+             mock.patch.object(log, "append", note("line", log.append)), \
+             mock.patch.object(queue.Store, "write", note("write", queue.Store.write)):
+            code = approve.approve(self.store, self.cfg, rec["id"], sha, USER, IP, now=NOW + timedelta(minutes=3),
+                                   confirm=note("typed yes", lambda r: True))
+        self.assertEqual(code, 0)
+        self.assertEqual(held, {"janus": {False}, "fetch": {False}, "start": {False}, "typed yes": {False}, "line": {True}, "write": {True}})
+
+    def test_a_deploy_that_ended_at_once_keeps_its_end(self):
+        sha, rec = self.pending()
+        for ok, text in ((True, "zeus-deploy-x"), (False, "no systemd")):
+            self.store.write(dict(rec, state="pending"))
+
+            def start(rid):
+                self.store.write(dict(self.store.read(rid), state="failed", reason="the build failed"))
+                return ok, text
+            with mock.patch.object(approve, "start_deploy", start):
+                self.approve(rec["id"], sha)
+            got = self.store.read(rec["id"])
+            self.assertEqual((got["state"], got["reason"]), ("failed", "the build failed"))
+            (self.store.done / (rec["id"] + ".json")).unlink()
 
     # the start
     def test_systemd_run_failure_keeps_the_approval_and_alerts(self):
