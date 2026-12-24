@@ -82,6 +82,16 @@ test("exp: not past, at most 240 s ahead, always later than the last one signed"
   assert.equal(s.getItem("zeus-root/exp/AAAA"), null);
 });
 
+test("one key has one spelling, so its memory cannot be walked around", async () => {
+  const s = storage(), as = (id, exp) => good({ exp, allowCredentials: [{ type: "public-key", id }] });
+  await signs(await as("AQIDBA", NOW + 170), s);
+  for (const id of ["AQIDBB", "AQIDBP"]) {                 // atob reads the same four bytes in them
+    assert.deepEqual(atob(id), atob("AQIDBA"));
+    await assert.rejects(signs(await as(id, NOW + 100), s), core.Stop);
+  }
+  assert.equal(s.m.size, 1);
+});
+
 test("no storage, no signature", async () => {
   const throws = () => { throw new Error("denied"); };
   for (const s of [{ getItem: throws, setItem: throws }, { getItem: () => null, setItem: throws },

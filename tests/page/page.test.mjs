@@ -13,7 +13,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { after, before, beforeEach, test } from "node:test";
+import { after, before, beforeEach, test as nodeTest } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url)), PAGE = join(REPO, "root/page");
@@ -24,6 +24,10 @@ const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", "
 const CLOSE = "Close the media ports to the apartment network", BT = "Restart Bluetooth on the server";
 
 let py, serve, proxy, browser, ctx, page, cdp, down = false, tamper = null, socket, listFile, spki, tmp, calls = [], problems = [];
+
+// HALF=0 or HALF=1 runs every other test, so that run.sh can run two browsers side by side
+let count = 0;
+const test = (name, fn) => { if (!process.env.HALF || count++ % 2 === Number(process.env.HALF)) nodeTest(name, fn); };
 
 const waiting = [];
 function root(cmd, args = {}) {
@@ -53,8 +57,13 @@ function answer(req, res) {
         const got = [];
         r.on("data", (c) => got.push(c)).on("end", () => {
           let data = Buffer.concat(got);
-          if (tamper) { const t = tamper(req.url.slice(5), data.toString()); if (t !== undefined) data = Buffer.from(t); }
-          res.writeHead(r.statusCode, { "content-type": r.headers["content-type"] });
+          let status = r.statusCode;
+          if (tamper) {
+            const t = tamper(req.url.slice(5), data.toString());
+            if (t === "cut") return req.socket.destroy();            // it reached the gate, and the answer got lost
+            if (t && t.status) { status = t.status; data = Buffer.from(JSON.stringify(t.body)); } else if (t !== undefined) data = Buffer.from(t);
+          }
+          res.writeHead(status, { "content-type": r.headers["content-type"] });
           res.end(data);
         });
       });
@@ -496,6 +505,228 @@ test("framed, opened by another page, or with a changed address: it does nothing
   await shows("Stopped");
 });
 
+const text = () => page.locator("main").innerText();
+const says = (re, timeout = 9000) => page.locator("main", { hasText: re }).waitFor({ timeout }).catch(async () => { throw new Error(`not said: ${re}, but: ${await text()}`); });
+const busy = { status: 503, body: { msg: "Zeus is busy; try again in a moment." } };
+const lastLine = async () => (await root("lines")).at(-1);
+const until = async (f) => { for (let i = 0; i < 160; i++) { if (await f()) return; await new Promise((r) => setTimeout(r, 50)); } throw new Error("never: " + f); };
+const sent = () => calls.some((c) => c.name === "finish");
+const plain = { body: "echo ZEUS_STAGE=change" };
+const script = (body, action = "close-media-lan") => root("script", { action, body });
+
+test("a busy gate does not end the check-in, and is said when it lasts", async () => {
+  await script(plain.body);
+  let refusals = 2;
+  tamper = (name) => (sent() && (name === "result" || name === "reach") && refusals-- > 0 ? busy : undefined);
+  await confirm("#close-media-lan");
+  await shows("Done");
+  assert.equal((await lastLine()).reach, "kept");
+  calls = [];
+  tamper = (name) => (sent() && name === "result" ? busy : undefined);
+  await confirm("#restart-bluetooth");
+  await shows("No answer yet");
+  await says(/Zeus is busy.*keeps trying.*What was started goes on without it/s);
+  assert.ok(!(await text()).includes("put back"), "a restart is never put back");
+  tamper = null;
+  await shows("Done");
+});
+
+test("a lost answer to finish: the page follows the run and never offers it again", async () => {
+  let n = 0;
+  tamper = (name) => (name === "finish" ? (n++ ? busy : "cut") : undefined);
+  const before = (await root("lines")).length;
+  await confirm("#restart-bluetooth");
+  await shows("Done", 12000);
+  assert.ok(n >= 2);
+  assert.equal((await root("lines")).length, before + 1);
+});
+
+test("cut off while it runs and while it waits: the page says so, with the time", async () => {
+  await script("echo ZEUS_STAGE=change; sleep 7");
+  await confirm("#close-media-lan");
+  await says(/Root is doing it now/);
+  down = true;
+  await shows("The server does not answer");
+  await says(/put back by itself after 10 minutes/);
+  await page.waitForTimeout(1500);
+  assert.equal(await heading(), "The server does not answer");
+  tamper = (name) => (name === "reach" ? "cut" : undefined);
+  down = false;
+  await says(/still has to check in/);
+  await root("root", { on: false });
+  down = true;
+  await says(/does not answer.*put back by itself at \d/s);
+  await root("root", { on: true });
+  down = false; tamper = null;
+  await shows("Done", 12000);
+  await script(plain.body);
+});
+
+test("an answer about another run or action counts as none", async () => {
+  await root("root", { on: false });
+  tamper = (name, data) => (name === "finish" ? JSON.stringify({ run: "r" + "0".repeat(20) })
+    : name === "result" && sent() ? JSON.stringify({ ...JSON.parse(data), run: "r" + "0".repeat(20), action: "self-test", state: "done", sentence: "Fine." }) : undefined);
+  await confirm("#close-media-lan");
+  await shows("The server does not answer");
+  tamper = (name, data) => (name === "result" || name === "reach" ? JSON.stringify({ ...JSON.parse(data), action: "self-test" }) : undefined);
+  await root("root", { on: true });
+  await shows("Done");
+  assert.match(await text(), new RegExp(CLOSE));
+  assert.ok(!(await text()).includes("Check zeus-root"));
+});
+
+test("a changed address: no signature is asked for, none is sent, and a run is still followed", async () => {
+  await open("#restart-bluetooth");
+  await page.locator("button.main[aria-disabled=false]").waitFor();
+  await page.evaluate(() => { window.asked = 0; const real = navigator.credentials.get.bind(navigator.credentials);
+    navigator.credentials.get = (o) => { window.asked++; return real(o); }; history.replaceState(null, "", "/#x"); });       // no event tells of it
+  await main().click();
+  await shows("The address changed");
+  assert.equal(await page.evaluate(() => window.asked), 0);
+  await open("#restart-bluetooth");
+  await page.locator("button.main[aria-disabled=false]").waitFor();
+  await page.evaluate(() => { const real = navigator.credentials.get.bind(navigator.credentials);
+    navigator.credentials.get = async (o) => { window.kept = JSON.parse(localStorage.getItem("zeus-root/tries")).length && JSON.parse(localStorage.getItem("zeus-root/tries"))[0].t;
+      const c = await real(o); history.replaceState(null, "", "/#x"); return c; }; });
+  await main().click();
+  await shows("The address changed");
+  assert.ok(Math.abs(await page.evaluate(() => window.kept) - Date.now() / 1000) < 5, "the nonce is kept before the fingerprint");
+  assert.ok(!calls.some((c) => c.name === "finish"));
+  await root("root", { on: false });
+  await confirm("#close-media-lan");
+  await shows("Working");
+  await page.evaluate(() => { location.hash = "x"; });
+  await page.waitForTimeout(300);
+  await root("root", { on: true });
+  await shows("Done");
+  assert.equal((await lastLine()).reach, "kept");
+});
+
+test("a late screen never replaces a newer one", async () => {
+  await root("root", { on: false });
+  await confirm("#restart-bluetooth");
+  await shows("Working");
+  await root("root", { on: true });
+  await shows("Done");
+  await page.route("**/api/history", async (r) => { await new Promise((ok) => setTimeout(ok, 2500)); await r.continue(); });
+  await open("");
+  await shows("Zeus");
+  await press(BT);
+  await page.locator("button.main[aria-disabled=false]").waitFor();
+  await press("Back to the list");
+  await main().click();
+  await shows("Done");
+  await page.waitForTimeout(2600);
+  assert.equal(await heading(), "Done");
+  await page.unroute("**/api/history");
+});
+
+test("a waiting run comes before a registration, and before the list", async () => {
+  await script(plain.body);
+  await root("root", { on: false });
+  await confirm("#close-media-lan");
+  await shows("Working");
+  const run = await page.evaluate(() => JSON.parse(localStorage.getItem("zeus-root/tries"))[0].run);
+  await page.goto("about:blank");
+  await root("root", { on: true });
+  await until(async () => (await root("waiting")).includes(run));
+  tamper = (name) => (name === "enrol" ? { status: 200, body: { sitting: "A".repeat(43), rpId: "h.example", algs: [-7], actions: [] } } : undefined);
+  await page.goto(ORIGIN + "/");
+  await shows("Done");
+  // a run that starts to wait only after the owner went back to the list
+  tamper = null;
+  await root("root", { on: false });
+  await confirm("#close-media-lan");
+  await shows("Working");
+  await page.evaluate(() => { const real = performance.now.bind(performance); performance.now = () => real() + 41000; });
+  await shows("Root has not answered yet");
+  await screen("unanswered");
+  await press("Back to the list");
+  await shows("Zeus");
+  await root("root", { on: true });
+  await shows("Done", 12000);
+  assert.equal((await lastLine()).reach, "kept");
+});
+
+test("a put-back that failed is not called done", async () => {
+  await script("echo ZEUS_STAGE=change");
+  await script("exit 3", "open-media-lan");
+  await root("root", { on: false });
+  await confirm("#close-media-lan");
+  await shows("Working");
+  await page.goto("about:blank");
+  await root("root", { on: true });
+  await until(async () => (await root("waiting")).length);
+  await root("forward", { seconds: 601 });
+  await until(async () => !(await root("waiting")).length);
+  await root("forward", { seconds: -601 });
+  await open();
+  await page.locator(".run", { hasText: "Could not be put back" }).first().waitFor();
+  assert.ok(!(await text()).includes("A put-back"), "one row for one change");
+  await screen("home-put-back-failed");
+  await script("echo ZEUS_STAGE=change", "open-media-lan");
+});
+
+test("looking for the keys during a game keeps no half list", async () => {
+  await open();
+  await shows("Zeus");
+  const kept = await page.evaluate(() => { const k = localStorage.getItem("zeus-root/keys"); localStorage.removeItem("zeus-root/keys"); return k; });
+  let n = 0;
+  tamper = (name) => (name === "begin" && ++n > 1 ? { status: 409, body: { msg: "A game is running; try after the game. Nothing ran." } } : undefined);
+  await press("Check the keys");
+  await press("Look for them");
+  await shows("Refused");
+  assert.equal(await page.evaluate(() => localStorage.getItem("zeus-root/keys")), null);
+  await page.evaluate((k) => localStorage.setItem("zeus-root/keys", k), kept);
+});
+
+test("a registration: one key at a time, never after a changed address, and a way on when it is over", async () => {
+  const { actions } = JSON.parse(readFileSync(listFile, "utf8"));
+  const body = { sitting: "A".repeat(43), rpId: "h.example", algs: [-7], actions: [{ action: actions[0].id, userId: "A".repeat(43) }] };
+  tamper = (name) => (name === "enrol" ? { status: 200, body } : undefined);
+  const ready = async () => { await open(); await shows("Set up this phone"); await page.getByLabel("Pairing code").fill("123456"); };
+  const stub = () => page.evaluate(() => { window.n = 0; navigator.credentials.create = () => { window.n++; return new Promise(() => {}); }; });
+  await ready();
+  await stub();
+  await page.evaluate(() => { const b = document.querySelector("button.main"); b.click(); b.click(); });
+  await page.waitForTimeout(200);
+  assert.equal(await page.evaluate(() => window.n), 1);
+  await ready();
+  await stub();
+  await page.evaluate(() => history.replaceState(null, "", "/#x"));
+  await main().click();
+  await shows("The address changed");
+  assert.equal(await page.evaluate(() => window.n), 0);
+  await ready();
+  await page.evaluate(() => { navigator.credentials.create = async () => ({ rawId: new Uint8Array(32), response: { clientDataJSON: new Uint8Array(9),
+    getPublicKey: () => new Uint8Array(9), getPublicKeyAlgorithm: () => -7, getAuthenticatorData: () => new Uint8Array(9) } }); });
+  tamper = (name) => (name === "enrol" ? { status: 409, body: { msg: "No registration is open. Start at the PC." } } : undefined);
+  await main().click();
+  await shows("Stopped");
+  await press("Open it again");
+  await shows("Zeus");
+});
+
+test("coming back to the page: read again, and awake while it works", async () => {
+  await open("#restart-bluetooth");
+  const go = page.locator("button.main[aria-disabled=false]");
+  await go.waitFor();
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await main().click({ force: true });
+  assert.equal(await heading(), BT);
+  await go.waitFor();
+  await page.evaluate(() => { window.locks = 0; Object.defineProperty(navigator, "wakeLock", { value: { request: async () => { window.locks++; return { released: true, release: async () => {} }; } } }); });
+  await root("root", { on: false });
+  await main().click();
+  await shows("Working");
+  await until(() => page.evaluate(() => window.locks >= 2));              // the phone took it away: asked for again
+  await root("root", { on: true });
+  await shows("Done");
+  await page.evaluate(() => { window.old = true; window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })); });
+  await until(() => page.evaluate(() => !window.old).catch(() => false));
+});
+
+// last: its script stays in the page
 test("without storage it signs nothing", async () => {
   await page.addInitScript(() => { Storage.prototype.setItem = () => { throw new Error("full"); }; });
   await confirm("#restart-bluetooth");

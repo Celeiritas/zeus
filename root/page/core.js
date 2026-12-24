@@ -18,11 +18,11 @@ export function b64u(bytes) {
 
 export function unb64u(text) {
   if (typeof text !== "string" || !B64U.test(text)) throw new Stop("Zeus sent something this page cannot read.");
-  try {
-    return Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
-  } catch {
-    throw new Stop("Zeus sent something this page cannot read.");
-  }
+  let bytes = null;
+  try { bytes = Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)); } catch { /* below */ }
+  // atob takes several spellings of the same bytes; only one may pass, or a key would have several memories below
+  if (bytes === null || b64u(bytes) !== text) throw new Stop("Zeus sent something this page cannot read.");
+  return bytes;
 }
 
 /** Canonical JSON as root writes it: keys sorted, no spaces, ASCII only. */
@@ -104,6 +104,7 @@ export async function toSign(answer, mine, now, memory) {
   if (!offered.length || !offered.every((c) => c && c.type === "public-key" && typeof c.id === "string" && B64U.test(c.id))) {
     throw wrong("the keys");             // never an empty list: the phone would then offer any passkey of this host
   }
+  const ids = offered.map((c) => ({ type: "public-key", id: unb64u(c.id) }));
   const challenge = await challengeOf({ action: mine.action, params: mine.params, list: mine.listSha,
     nonce: answer.nonce, exp: answer.exp, origin: mine.origin });
   if (answer.challenge !== b64u(challenge)) throw wrong("what to sign");
@@ -118,7 +119,7 @@ export async function toSign(answer, mine, now, memory) {
   }
   for (const c of offered) memory.set(c.id, answer.exp);
   return { challenge, rpId: mine.host, userVerification: "required", timeout: 60000,
-    allowCredentials: offered.map((c) => ({ type: "public-key", id: unb64u(c.id) })) };
+    allowCredentials: ids };
 }
 
 /** The last tries of this phone, newest first: a check-in needs the nonce of its run. */

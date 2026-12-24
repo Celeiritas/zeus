@@ -13,6 +13,7 @@ const tries = core.tries(storageOrThrower()), myKeys = core.keyList(storageOrThr
 let list = null;                                          // { sha, actions: Map }
 let view = 0;                                             // goes up with every screen: a timer of an older one stops
 let dead = false;
+let handed = false;                                       // a signed try is on its way or running: the page stays with it
 
 function storageOrThrower() {
   try { return window.localStorage; } catch {
@@ -65,7 +66,7 @@ function show(title, ...children) {
 const say = (text) => { if (live.textContent !== text) live.textContent = text; };
 const button = (text, onclick, cls = "", ic = null) => h("button", { type: "button", class: cls, onclick }, ic && icon(ic), text);
 const stateHead = (kind, ic, word) => h("h1", { tabindex: "-1", class: "state " + kind }, icon(ic), h("span", { class: "word" }, word));
-const homeButton = () => button("Back to the list", home, "", "back");
+const homeButton = (go = () => home()) => button("Back to the list", go, "", "back");
 const time = (iso) => { const d = new Date(iso); return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); };
 const day = (iso) => { const d = new Date(iso); return isNaN(d) ? "" : d.toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }); };
 
@@ -111,7 +112,7 @@ async function approve(action, params) {
   const answer = await call("begin", Object.keys(params).length ? { action, params } : { action });
   const publicKey = await core.toSign(answer, { action, params, listSha: list.sha, origin: ORIGIN, host: HOST }, now(), memory);
   checkAddress();
-  const run = await core.runId(answer.nonce);
+  const run = await core.runId(answer.nonce);               // the page's own name for it: no answer can put another in its place
   tries.keep({ nonce: answer.nonce, run, action, t: now() });        // before anything can run: only its nonce can check in
   let c;
   try { c = await navigator.credentials.get({ publicKey }); } catch (e) {
@@ -122,14 +123,24 @@ async function approve(action, params) {
   const r = c.response, body = { nonce: answer.nonce, credentialId: core.b64u(c.rawId), clientDataJSON: core.b64u(r.clientDataJSON),
     authenticatorData: core.b64u(r.authenticatorData), signature: core.b64u(r.signature),
     userHandle: r.userHandle && r.userHandle.byteLength ? core.b64u(r.userHandle) : null };
+  handed = true;
+  let maybe = false;       // it may have arrived although no good answer came back; Chrome resends by itself, so also at the first "busy"
   for (let i = 0; ; i++) {
-    try { return (await call("finish", body)).run; } catch (e) {        // the same try again: the gate knows it
-      if (!(e instanceof Silent)) throw e;
-      if (i >= 4) return run;                                          // it may have arrived: watch for its result
+    try { await call("finish", body); return run; } catch (e) {         // the same try again: the gate knows it
+      maybe ||= !(e instanceof Refused) || e.status === 429 || e.status >= 500;
+      if (!maybe) { handed = false; throw e; }
+      if (i >= 4) return run;                                          // watch for its result
       say("The server does not answer. Trying again…");
       await sleep(1000);
     }
   }
+}
+
+/** The state of one run. An answer about another run counts as none. */
+async function stateOf(run, nonce = null) {
+  const res = nonce ? await call("reach", { nonce }) : await call("result", { run });
+  if (!res || res.run !== run) throw new Silent();
+  return res;
 }
 
 /** Show what went wrong, in the words of whoever knows, and a way on. */
@@ -152,17 +163,23 @@ function silent(retry) {
 // --- the first screen ------------------------------------------------------------------------------------------------
 
 async function open() {
+  const from = view;
   try {
     if (!list) await loadList();
-    let window_ = null;
+    let waiting = null, refused = null, window_ = null;    // first the check-in: a registration may not keep it waiting
+    try { waiting = await call("result", {}); } catch (e) { if (e instanceof Silent) throw e; refused = e; }
+    if (view !== from) return;                             // another screen came first: this answer is late
+    if (waiting && waiting.run && tries.nonceOf(waiting.run)) return follow(waiting.run, waiting);
     try { window_ = await call("enrol", {}); } catch (e) { if (e instanceof Silent) throw e; }
+    if (view !== from) return;
     if (window_) return setup(window_);
-    const waiting = await call("result", {});
+    if (refused) throw refused;
     if (waiting.run) return follow(waiting.run, waiting);
     const mine = tries.latest(now(), 900);                 // handed over a moment ago, and root is still at it
     if (mine) {
       let res = null;
-      try { res = await call("result", { run: mine.run }); } catch (e) { if (e instanceof Silent) throw e; }     // it never got that far
+      try { res = await stateOf(mine.run); } catch (e) { if (e instanceof Silent) throw e; }     // it never got that far
+      if (view !== from) return;
       if (res && !ENDS[res.state]) return follow(mine.run, res);
     }
     if (WANTED && !opened) {
@@ -171,7 +188,7 @@ async function open() {
       return failed(new Stop("The link names something that is not on the list. Nothing ran."));
     }
     return await home();
-  } catch (e) { failed(e, open); }
+  } catch (e) { if (view === from) failed(e, open); }
 }
 let opened = false;
 
@@ -179,23 +196,51 @@ const OUTCOMES = { done: ["ok", "check", "Done"], undone: ["wait", "back", "Put 
   failed: ["bad", "cross", "Failed"], refused: ["bad", "stop", "Refused"], "key-checked": ["ok", "key", "Key works"] };
 const REASONS = { paused: "root changes are paused", "rate-limit": "too often", game: "a game was running", busy: "something else was running",
   expired: "too late", "used-nonce": "sent twice", "list-changed": "the list had changed", signature: "a wrong signature",
-  "revoked-key": "the key was ended", "unknown-key": "an unknown key", "wrong-device": "another device" };
+  "revoked-key": "the key was ended", "unknown-key": "an unknown key", "wrong-device": "another device",
+  "older-than-last": "a newer one came first", "script-changed": "its script had changed", "root-files": "root's files are not in order" };
+let left = null;                                          // a waiting run of another browser that the owner walked away from
 
+/** The list. A run that waits for this phone's check-in comes before it, also when it starts to wait only later. */
 async function home() {
-  let history = null, quiet = false;
-  try { history = (await call("history", {})).lines; } catch (e) { if (e instanceof Silent) return silent(home); quiet = true; }
+  const from = view;
+  let lines = null, quiet = false, waiting = null;
+  try {
+    waiting = await waitingRun();
+    lines = (await call("history", {})).lines;
+  } catch (e) { if (view !== from) return; if (e instanceof Silent) return silent(home); quiet = true; }
+  if (view !== from) return;                               // another screen came first: this answer is late
+  if (waiting) return follow(waiting.run, waiting);
   const of = (kind) => [...list.actions.values()].filter((a) => a.kind === kind);
   const item = (a) => h("li", {}, button(a.title, () => ask(a), "", a.icon));
-  show("Zeus", h("p", { class: "quiet" }, "Nothing is waiting for you. Choose something below; you confirm it with your fingerprint."),
+  const history = Array.isArray(lines) ? lines.filter((x, _, all) => !(ofUndo(x) && all.some((y) => PUT_BACK[y.reach] && y.run === "r" + x.run.slice(1)))) : [];
+  const me = show("Zeus", h("p", { class: "quiet" }, "Nothing is waiting for you. Choose something below; you confirm it with your fingerprint."),
     h("h2", {}, "Change something"), h("ul", {}, [...of("change"), ...of("put-back")].map(item)),
     h("h2", {}, "Check"), h("ul", {}, of("check").map(item), h("li", {}, button("Check the keys of this phone", checkKeys, "", "key"))),
     h("h2", {}, "Last runs"),
     quiet ? h("p", {}, "The last runs could not be read.") : history.length ? h("ul", {}, history.slice().reverse().map(runLine))
       : h("p", { class: "quiet" }, "Nothing ran yet."));
+  while (view === me && !dead && tries.latest(now(), 900)) {        // one of them may still start, and then wait
+    await sleep(5000);
+    if (view !== me) return;
+    let late = null;
+    try { late = await waitingRun(); } catch { /* the next time */ }
+    if (late && view === me) return follow(late.run, late);
+  }
 }
 
+async function waitingRun() {
+  let res;
+  try { res = await call("result", {}); } catch (e) { if (e instanceof Silent) throw e; return null; }
+  return res.run && res.run !== left ? res : null;
+}
+
+const PUT_BACK = { undone: OUTCOMES.undone, "undo-failed": ["bad", "cross", "Could not be put back"] };
+/** Root writes the undo of a put-back on a line of its own, with u for r in its run's name. The change's line says it already. */
+const ofUndo = (x) => typeof x.run === "string" && x.run[0] === "u";
+
 function runLine(x) {
-  const [kind, ic, word] = x.reach === "undone" ? OUTCOMES.undone : OUTCOMES[x.outcome] || ["wait", "warn", String(x.outcome || "Unreadable line")];
+  const [kind, ic, word] = ofUndo(x) ? (x.outcome === "undone" ? ["wait", "back", "A put-back ran"] : ["bad", "cross", "A put-back failed"])
+    : PUT_BACK[x.reach] || OUTCOMES[x.outcome] || ["wait", "warn", String(x.outcome || "Unreadable line")];
   const why = x.outcome === "refused" && x.reason ? ": " + (REASONS[x.reason] || x.reason) : "";
   return h("li", { class: "run " + kind }, icon(ic), h("span", {}, h("span", { class: "word" }, word), why),
     h("span", { class: "quiet" }, [x.title || (x.outcome === "key-checked" ? "A check of one key" : x.action), x.t && day(x.t), x.label].filter(Boolean).join(" · ")));
@@ -250,7 +295,7 @@ function ask(a) {
 
 async function start(a) {
   show(stateHead("wait", "key", "Your fingerprint, please"), h("p", {}, a.title), h("p", { class: "quiet" }, "Nothing runs before that."));
-  try { follow(await approve(a.id, {}), null); } catch (e) { failed(e, () => ask(a)); }
+  try { await follow(await approve(a.id, {}), null); } catch (e) { failed(e, () => ask(a)); }
 }
 
 // --- following a run -------------------------------------------------------------------------------------------------
@@ -261,47 +306,65 @@ const ENDS = { done: ["ok", "check", "Done"], stopped: ["wait", "stop", "Stopped
 const titleOf = (action) => (list.actions.get(action) || { title: "" }).title;
 
 async function follow(run, first) {
-  const nonce = tries.nonceOf(run);
+  const nonce = tries.nonceOf(run), mine = tries.actionOf(run);
+  const actionOf = (res) => list.actions.get(mine || (res && res.action));
   const head = stateHead("wait", "clock", "Working…"), steps = h("ol", {});
-  const what = h("p", {}, titleOf(tries.actionOf(run))), text = h("p", { class: "note" }, "Handed over to root.");
+  const what = h("p", {}, titleOf(mine)), text = h("p", { class: "note" }, "Handed over to root.");
   const me = show(head, what, text, steps);
-  let res = first, heard = performance.now(), began = heard, lock = null;
-  try { lock = await navigator.wakeLock.request("screen"); } catch { /* the screen may go dark: nothing else changes */ }
+  const on = () => view === me && !dead;
+  let res = first, heard = performance.now(), quiet = null, lock = null;
+  const began = heard;
+  handed = true;
   const set = (word, sentence) => {
     head.querySelector(".word").textContent = word;
     text.textContent = sentence;
     say(word + " " + sentence);
   };
+  const leave = (go) => { if (!main.querySelector("button")) main.append(homeButton(go)); };
+  const awake = async () => {                              // the phone drops it whenever the page is hidden
+    if (document.visibilityState !== "visible" || (lock && !lock.released)) return;
+    try { lock = await navigator.wakeLock.request("screen"); } catch { /* the screen may go dark: nothing else changes */ }
+  };
+  const tell = () => {
+    const a = actionOf(res), state = res && res.state;
+    const back = res && res.deadline ? "at " + time(res.deadline) : "after 10 minutes";
+    if (a) what.textContent = a.title;
+    if (quiet) {
+      if (performance.now() - heard < SILENT_MS) return;
+      const why = quiet instanceof Refused ? quiet.message + " " : "";
+      set(why ? "No answer yet" : "The server does not answer", why + "This page keeps trying." + (state === "waiting" || (a && a.can_cut_you_off)
+        ? " If the change cut your phone off, it is put back by itself " + back + "." : " What was started goes on without it."));
+      return;
+    }
+    if (res) steps.replaceChildren(...(res.steps || []).map(([n, of, s]) => h("li", { class: "quiet" }, n + " of " + of + ": " + s)));
+    if (state === "waiting") {
+      set("Your phone still has to check in", nonce ? "One moment: this page does it by itself."
+        : "This browser did not start this change, so it cannot check in. It is put back " + back + ".");
+      if (!nonce) leave(() => { left = run; home(); });
+    } else if (!state && performance.now() - began > 40000) {
+      set("Root has not answered yet", "It may be busy. Look at the last runs before you try again.");
+      leave();
+    } else set("Working…", state === "running" ? "Root is doing it now." : "Handed over to root.");
+  };
   try {
-    while (view === me && !dead) {
-      if (res) {
-        const a = list.actions.get(res.action);
-        what.textContent = a ? a.title : what.textContent;
-        steps.replaceChildren(...(res.steps || []).map(([n, of, s]) => h("li", { class: "quiet" }, n + " of " + of + ": " + s)));
-        if (ENDS[res.state]) return finished(res, a);
-        if (res.state === "waiting") {
-          set("Your phone still has to check in", nonce ? "One moment: this page does it by itself."
-            : "This browser did not start this change, so it cannot check in. It is put back at " + time(res.deadline) + ".");
-        } else if (performance.now() - began > 40000 && !res.state) {
-          set("Root has not answered yet", "It may be busy. Look at the last runs before you try again.");
-          if (!main.querySelector("button")) main.append(homeButton());
-        } else set("Working…", res.state === "running" ? "Root is doing it now." : "Handed over to root.");
-      }
+    while (on()) {
+      if (res && ENDS[res.state]) return finished(res, actionOf(res));
+      if (first || quiet) tell();
+      await awake();
       if (first) first = null; else await sleep(POLL_MS);
-      if (view !== me || dead) return;
+      if (!on()) return;
       try {
-        res = res && res.state === "waiting" && nonce ? await call("reach", { nonce }) : await call("result", { run });
+        res = await stateOf(run, res && res.state === "waiting" ? nonce : null);
         heard = performance.now();
+        quiet = null;
+        if (on() && !ENDS[res.state]) tell();
       } catch (e) {
-        if (!(e instanceof Silent)) throw e;
-        if (performance.now() - heard > SILENT_MS) {
-          set("The server does not answer", res && res.deadline
-            ? "This page keeps trying. If it stays silent, the change is put back by itself at " + time(res.deadline) + "."
-            : "This page keeps trying. If the change cut your phone off, it is put back by itself after 10 minutes.");
-        }
+        if (e instanceof Refused && e.status === 404) throw new Stop("Zeus does not know this try. Look at the last runs before you try again.");
+        if (!(e instanceof Silent || e instanceof Refused)) throw e;
+        quiet = e;                                         // busy, or cut off: a run is not over because one answer is missing
       }
     }
-  } catch (e) { if (view === me) failed(e); } finally { if (lock) lock.release().catch(() => {}); }
+  } catch (e) { if (on()) failed(e); } finally { handed = false; if (lock) lock.release().catch(() => {}); }
 }
 
 function finished(res, a) {
@@ -328,35 +391,40 @@ function checkKeys() {
         let res = { state: null };
         for (let i = 0; i < 40 && !ENDS[res.state]; i++) {
           await sleep(i ? POLL_MS : 300);
-          try { res = await call("result", { run }); } catch (e) { if (!(e instanceof Silent)) throw e; }
+          try { res = await stateOf(run); } catch (e) { if (!(e instanceof Silent)) throw e; }
         }
         const works = res.state === "done";
         status.className = "state small " + (works ? "ok" : "bad");
         status.replaceChildren(icon(works ? "check" : "cross"), h("span", { class: "word" }, works ? "Works" : res.sentence || "Root has not answered."));
-      } catch (e) { status.textContent = e instanceof Silent ? "The server does not answer." : e.message; }
+        handed = false;
+      } catch (e) { handed = false; status.textContent = e instanceof Silent ? "The server does not answer." : e.message; }
       b.setAttribute("aria-disabled", "false");
       say(a.title + ": " + status.textContent);
     }, "", "key");
     return h("li", { class: "keyrow" }, b, status);
   });
   show("The keys of this phone", h("p", {}, "There is one key for each action. A check asks for your fingerprint and runs nothing."),
+    h("p", { class: "quiet" }, "Each check is one of the 10 tries this phone has in 10 minutes."),
     rows.length ? h("ul", {}, rows) : h("p", {}, "This browser does not know its keys (its data was cleared, perhaps)."),
+    rows.length ? null : h("p", { class: "quiet" }, "Looking for them takes " + list.actions.size + " tries."),
     rows.length ? null : button("Look for them", findKeys, "main"), homeButton());
 }
 
 async function findKeys() {
-  const found = [];
+  const found = [], from = view;
   say("Looking…");
   try {
     for (const a of list.actions.values()) {
+      if (view !== from) return;
       try {
         for (const c of (await call("begin", { action: a.id })).allowCredentials) found.push({ ref: await core.keyRef(c.id), action: a.id });
-      } catch (e) { if (!(e instanceof Refused) || e.status === 429) throw e; }        // no key for this one, or a game
+      } catch (e) { if (!(e instanceof Refused) || e.status !== 404) throw e; }        // 404: no key for this one
     }
+    if (view !== from) return;
     if (!found.length) return failed(new Stop("Zeus knows no key of this phone. Register it at the PC: sudo zeus-root enroll"));
     myKeys.set(found);
     checkKeys();
-  } catch (e) { failed(e, findKeys); }
+  } catch (e) { if (view === from) failed(e, findKeys); }
 }
 
 // --- the first registration ------------------------------------------------------------------------------------------
@@ -393,6 +461,11 @@ function setup(w) {
       myKeys.set(await Promise.all(made.map(async (k) => ({ ref: await core.keyRef(k.credentialId), action: k.action }))));
       return compare(await core.checkWords(w.sitting, made.map((k, i) => ({ ...k, userId: wanted[i].userId })), words), () => { again("Type the code again. The keys are made already."); });
     } catch (e) {
+      if (dead) return;
+      if (e instanceof Refused && (e.status === 409 || e.status === 429)) {            // this registration is over: a new one needs a new page
+        show(stateHead("bad", "stop", "Stopped"), h("p", {}, e.message), button("Open it again", () => location.reload(), "main"));
+        return;
+      }
       again(e instanceof Silent ? "The server does not answer. Press the button again."
         : e instanceof Stop || e instanceof Refused ? e.message : "The phone could not make the key (" + e.name + "). Press the button again.");
     }
@@ -442,11 +515,11 @@ function compare(words, wrongCode) {
 
 function checkAddress() {
   if (location.href !== START) {
-    end("The address changed", "The address of this page changed while it was open, so it stopped. Nothing ran.");
-    throw new Stop("The address of this page changed. Nothing ran.");
+    end("The address changed", "The address of this page changed while it was open, so it stopped. It starts nothing more.");
+    throw new Stop("The address of this page changed.");
   }
 }
-for (const ev of ["hashchange", "popstate"]) window.addEventListener(ev, () => { try { checkAddress(); } catch { /* it ended */ } });
+for (const ev of ["hashchange", "popstate"]) window.addEventListener(ev, () => { if (!handed) try { checkAddress(); } catch { /* it ended */ } });
 window.addEventListener("pageshow", (e) => { if (e.persisted) location.reload(); });
 
 if (window.top !== window) end("Stopped", "This page does not work inside another page.", false);
