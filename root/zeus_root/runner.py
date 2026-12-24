@@ -78,10 +78,13 @@ SENTENCES = {
     "stopped": "{title} stopped before it changed anything.",
     "failed-undone": "{title} failed after it changed something, and it was put back.",
     "failed-undo-failed": "{title} failed after it changed something, and putting it back failed too.",
+    "no-watch": "{title} did not start, because its put-back could not be prepared. Nothing ran.",
+    "no-log": "{title} did not start, because its log could not be written. Nothing ran.",
     "not-back": "{title}: the service did not come back up",
     "undo-failed": "{title} failed, and its undo failed too",
     "key-checked": "This key checked out. Nothing ran.",
     "crashed": "Root stopped while {title} ran, so it may be half done; nothing was put back.",
+    "crashed-put-back": "Root stopped while {title} ran, so it may be half done; it will be put back.",
     "pause": "Zeus refused 3 tries; root changes are paused for an hour",
 }
 
@@ -92,6 +95,10 @@ class ScriptOutcome(NamedTuple):
     secs: float
     timed_out: bool         # its limit ran out and its whole process group was killed
     started: bool           # False when it could not start at all (exit 127 then; a script's own 127 says True)
+
+
+class NoLog(OSError):
+    """The run's log cannot be opened (a full disk), so its script was not started."""
 
 
 class Loaded(NamedTuple):
@@ -105,9 +112,10 @@ class TreeProblem(Exception):
     """Root's own files break the file rules, or one of them does not load: nothing runs (design §16.3)."""
 
 
-def load(ctx):
-    """The file rules first, then config.json, actions.json and keys.json. Raises TreeProblem."""
-    problems = config.file_problems(ctx)
+def load(ctx, gate_folders=True):
+    """The file rules first, then config.json, actions.json and keys.json. Raises TreeProblem. gate_folders=False: for a
+    put-back, which needs neither the inbox nor enrol/."""
+    problems = config.file_problems(ctx, gate_folders)
     if problems:
         raise TreeProblem(problems[0])
     try:
@@ -208,12 +216,20 @@ def run_entry(ctx, entry, run, limit_s, log_path):
     """Run one listed script once: re-hashed right before (a mismatch raises the `script-changed` Refusal), no
     arguments, working folder /, stdin from /dev/null (a read ends at once), an environment of exactly PATH and
     ZEUS_ROOT_RUN=<run>, its own process group (start_new_session), stdout and stderr appended to log_path (644). When
-    limit_s runs out the whole group is killed. Returns ScriptOutcome; a script that cannot start answers exit 127."""
+    limit_s runs out the whole group is killed. Returns ScriptOutcome; a script that cannot start answers exit 127. A
+    log_path that cannot be opened stops a run, but never an undo (whose run id begins with u): on a full disk its
+    output is lost, and the change is still put back (Z3 review)."""
     if not script_matches(ctx, entry):
         raise refusal("script-changed", entry.title)
-    fd = os.open(log_path, _LOG_OPEN, 0o644)
     try:
-        if os.name == "posix":
+        fd = os.open(log_path, _LOG_OPEN, 0o644)
+    except OSError as e:
+        if not run.startswith("u"):
+            raise NoLog(*e.args) from None
+        log_path = os.devnull
+        fd = os.open(log_path, os.O_WRONLY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        if os.name == "posix" and log_path != os.devnull:
             os.fchmod(fd, 0o644)
         offset = os.fstat(fd).st_size
         t0 = time.monotonic()
@@ -244,7 +260,8 @@ def log_path(ctx, run):
 
 
 def undo_run_id(run):
-    """The run id of an undo: "u" + the run's 20 hex (the failure's undo, or a put-back's; never both for one run)."""
+    """The run id of an undo: "u" + the run's 20 hex (the failure's undo, or a put-back's; both only when a start died
+    after a failure's undo and before it took its reach file away)."""
     return "u" + run[1:]
 
 
@@ -259,10 +276,10 @@ class _Start:
         self.over_cap = 0           # entries set aside unread past the hourly cap
 
 
-def load_or_problem(ctx):
+def load_or_problem(ctx, gate_folders=True):
     """(Loaded, None), or (None, why) when root's own files break the rules or do not load."""
     try:
-        return load(ctx), None
+        return load(ctx, gate_folders), None
     except TreeProblem as e:
         return None, str(e)
 
@@ -287,9 +304,10 @@ def start(ctx):
 def _locked_start(ctx):
     loaded, problem = load_or_problem(ctx)
     s = _Start(ctx, loaded, problem)
-    if problem is None:
-        s.ran = reach.due(ctx, loaded) > 0
-    else:
+    for_undo = loaded if problem is None else load_or_problem(ctx, False)[0]
+    if for_undo is not None:
+        s.ran = reach.due(ctx, for_undo) > 0
+    if problem is not None:
         logs.attention(ctx, "file-rules", "Root's own files break the ownership or mode rules (%s); nothing runs "
                        "until they are fixed" % problem, None)
     leftovers(ctx, loaded)
@@ -330,7 +348,8 @@ def _flood(ctx, taken):
 def leftovers(ctx, loaded):
     """Every entry already in work/ when a start (or boot) begins was left by a crashed start: its nonce is spent if
     it reads as a record with a canonical nonce (exp None: its signature is not checked), a result that still says
-    running becomes failed (the change may be half done; nothing is put back), and it goes to quarantine, never
+    running becomes failed (the change may be half done; only one that can cut the phone off is put back, by its reach
+    file), and it goes to quarantine, never
     re-run. A spend that fails is logged and the entry is quarantined anyway. loaded (None when root's files are
     broken) gives the crashed sentence its title. Each leftover takes a slot of the hourly cap first, as every opened
     entry does (re-check notes, item 2); past it, it and the rest wait in work/, unread and unspent, for a start in a
@@ -382,7 +401,11 @@ def _crashed_result(ctx, run, loaded):
     if res is not None and res["state"] == "running":
         entry = loaded.actions.get(res["action"]) if loaded is not None else None
         title = entry.title if entry is not None else "This action"
-        logs.write_result(ctx, run, state="failed", sentence=sentence("crashed", title), undo_ran=False)
+        crash = reach.after_crash(ctx, run)
+        if crash == "waiting":            # the script had ended well; only the result was not written yet
+            return
+        name = "crashed-put-back" if crash == "put-back" else "crashed"
+        logs.write_result(ctx, run, state="failed", sentence=sentence(name, title), undo_ran=False)
 
 
 def _opened(s, path):
@@ -573,28 +596,45 @@ def _run(s, rec, run, entry, v):
     ctx = s.ctx
     s.ran = True
     state.note_run(ctx, entry.id)
-    logs.write_result(ctx, run, action=entry.id, state="running")
     line = _line(s, rec, run, v)
+    armed = entry.can_cut_you_off     # then the wait is on disk before the script starts: this start may die with it
+    if armed and not reach.arm(ctx, run, entry, rec["seen"], dict(line, outcome="failed", crashed=True,
+                                                                  started=iso(ctx, ctx.now()))):
+        logs.write_result(ctx, run, action=entry.id, state="stopped", sentence=sentence("no-watch", entry.title))
+        logs.append_run(ctx, dict(line, outcome="stopped", reason="no-watch", undo_ran=False))
+        logs.attention(ctx, "watcher-failed", sentence("no-watch", entry.title), run)
+        return
+    logs.write_result(ctx, run, action=entry.id, state="running")
     try:
         out = run_entry(ctx, entry, run, ctx.script_limit_s, log_path(ctx, run))
     except Refusal as r:              # the script changed between the check and the run: nothing ran
+        if armed:
+            reach.disarm(ctx, run)
         line.update({"outcome": "refused", "reason": r.reason, "class": r.cls})
         logs.append_run(ctx, line)
         logs.write_result(ctx, run, state="stopped", sentence=r.sentence)
         _attend(ctx, r, run)
         return
+    except NoLog:                     # nor did it start here: nothing to put back. The unit fails, as on any full disk
+        if armed:
+            reach.disarm(ctx, run)
+        logs.write_result(ctx, run, state="stopped", sentence=sentence("no-log", entry.title))
+        raise
     line.update({"exit": out.exit, "secs": out.secs, "staged": out.staged, "timed_out": out.timed_out,
                  "undo_ran": False})
     if out.exit == 0 and not out.timed_out:
-        reach.supersede(ctx, entry, s.loaded)
         line["outcome"] = "done"
-        if entry.can_cut_you_off:
+        if entry.can_cut_you_off:         # its own wait first: superseding first and dying then would leave neither
             reach.begin(ctx, run, entry, rec["seen"], dict(line, started=iso(ctx, ctx.now())))
+            reach.supersede(ctx, entry, s.loaded, run)
             return
+        reach.supersede(ctx, entry, s.loaded, run)
         logs.append_run(ctx, line)
         logs.write_result(ctx, run, state="done")
         return
     if not out.staged:
+        if armed:                     # first: nothing changed, so a crash from here on has nothing to put back
+            reach.disarm(ctx, run)
         line["outcome"] = "stopped"
         logs.append_run(ctx, line)
         logs.write_result(ctx, run, state="stopped", sentence=sentence("stopped", entry.title))
@@ -611,9 +651,12 @@ def _run(s, rec, run, entry, v):
     if undo_out is not None:
         line["undo"] = {"run": undo_run_id(run), "action": entry.undo, "exit": undo_out.exit, "secs": undo_out.secs,
                         "timed_out": undo_out.timed_out}
-    logs.append_run(ctx, line)
+    # the result first, as in a put-back: when the line cannot be written, it still says that the undo ran
     logs.write_result(ctx, run, state="failed", undo_ran=undo_ran, undo_ok=undo_ok,
                       sentence=sentence("failed-undone" if undo_ok else "failed-undo-failed", entry.title))
+    logs.append_run(ctx, line)
+    if armed:                         # last: a crash before this runs the undo once more, which changes nothing
+        reach.disarm(ctx, run)
     if not undo_ok:
         logs.attention(ctx, "undo-failed", sentence("undo-failed", entry.title), run)
 

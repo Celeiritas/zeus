@@ -6,12 +6,14 @@ running game delays it by at most reach_game_max_s. Linux only (flock, scripts).
 """
 import json
 import os
+import signal
+import time
 import unittest
 from unittest import mock
 
 from tests.root_support import Phone
 from tests.test_root_runner import CLOSE, RunnerCase
-from zeus_root import logs, reach, runner, state
+from zeus_root import canon, logs, reach, runner, state
 from zeus_root.ctx import CmdResult, iso
 
 CLOSE_SCRIPT = "#!/bin/sh\necho close $ZEUS_ROOT_RUN\necho ZEUS_STAGE=change\nexit 0\n"
@@ -63,7 +65,7 @@ class WaitTest(ReachCase):
         self.assertEqual((res["state"], res["deadline"], res["remind_at"]),
                          ("waiting", iso(self.ctx, self.t0 + 600), iso(self.ctx, self.t0 + 300)))
         self.assertEqual(self.lines(run), [])
-        self.assertEqual(self.timer("start", run), 1)
+        self.assertEqual(self.timer("start", run), 2)        # before the script (armed), and when the wait begins
         path = self.reach_file(run)
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         doc = json.loads(path.read_bytes())
@@ -470,7 +472,7 @@ class BootTest(ReachCase):
         _, run = self.closed()
         self.at(100)
         self.assertEqual(reach.boot(self.ctx), 0)
-        self.assertEqual(self.timer("start", run), 2)
+        self.assertEqual(self.timer("start", run), 3)
         self.waits(run)
         self.assertEqual(self.ran(), [run])
 
@@ -523,7 +525,7 @@ class BootTest(ReachCase):
         os.chmod(self.ctx.etc / "config.json", 0o666)
         self.at(100)
         self.assertEqual(reach.boot(self.ctx), 1)
-        self.assertEqual(self.timer("start", run), 2)
+        self.assertEqual(self.timer("start", run), 3)
         os.chmod(self.ctx.etc / "config.json", 0o644)
         self.at(700)
         self.tick(run)
@@ -563,7 +565,7 @@ class BootTest(ReachCase):
         self.at(100)
         with self.assertRaises(state.Broken):
             reach.boot(self.ctx)
-        self.assertEqual((self.timer("start", run), self.timer("start", bad)), (2, 1))
+        self.assertEqual((self.timer("start", run), self.timer("start", bad)), (3, 1))
         self.at(700)
         self.tick(run)
         self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
@@ -588,7 +590,7 @@ class BootTest(ReachCase):
         self.at(700)
         with self.lock_held():
             self.assertEqual(reach.boot(self.ctx), 1)
-        self.assertEqual(self.timer("start", run), 2)
+        self.assertEqual(self.timer("start", run), 3)
         self.tick(run)
         self.assertEqual([(x["outcome"], x.get("reach")) for x in self.lines(run)], [("done", "kept")])
         self.assertEqual(logs.read_result(self.ctx, run)["state"], "done")
@@ -601,7 +603,7 @@ class BootTest(ReachCase):
         self.at(100)
         with self.lock_held():
             self.assertEqual(reach.boot(self.ctx), 1)
-        self.assertEqual(self.timer("start", run), 2)
+        self.assertEqual(self.timer("start", run), 3)
         self.waits(run)
         self.assertEqual(len(self.folder("work")), 1)        # leftovers wait for the lock
         self.at(700)
@@ -613,7 +615,12 @@ class BootTest(ReachCase):
         from zeus_root import canon
         nonce = "A" * 42 + "E"
         run = canon.run_id(nonce)
-        self.ctx.cmd.answers[(SYSTEMCTL, "start", "zeus-root-reach@%s.timer" % run)] = CmdResult(1, "", "")
+        real, starts = self.ctx.cmd, []
+
+        def cmd(argv, timeout):
+            starts.extend([1] if argv[1:2] == ["start"] else [])
+            return CmdResult(1, "", "") if len(starts) == 2 and argv[1:2] == ["start"] else real(argv, timeout)
+        self.ctx.cmd = cmd
         self.put(self.close.record(nonce=nonce))
         self.start()
         self.waits(run)
@@ -621,6 +628,552 @@ class BootTest(ReachCase):
         self.at(601)
         self.start()
         self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+
+    def test_a_wait_that_goes_on_after_a_restart_can_still_be_kept(self):
+        """/run is empty after a restart, so boot writes the `waiting` result again: the gate passes a check-in on only
+        while root's result says waiting."""
+        rec, run = self.closed()
+        before = logs.read_result(self.ctx, run)
+        os.unlink(self.ctx.run / "results" / (run + ".json"))
+        self.at(100)
+        self.assertEqual(reach.boot(self.ctx), 0)
+        after = logs.read_result(self.ctx, run)
+        same = ("run", "action", "state", "started", "deadline", "remind_at")
+        self.assertEqual([after[k] for k in same], [before[k] for k in same])
+        self.at(120)
+        self.put(self.close.check_in(run))
+        self.start()
+        self.assertEqual(self.line(rec)["reach"], "kept")
+
+
+class ArmedTest(ReachCase):
+    """Z3: the wait is on disk before the script starts, so a start that dies while the script runs is put back."""
+
+    def killed(self, after_the_script=True):
+        """A start killed in the middle of the script of `close-media-lan` (or just before it)."""
+        real = runner.run_entry
+
+        def run_entry(ctx, *args):
+            if after_the_script:
+                real(ctx, *args)
+            raise Killed("in the script")
+        rec = self.close.record()
+        self.put(rec)
+        with mock.patch.object(runner, "run_entry", run_entry):
+            with self.assertRaises(Killed):
+                runner.start(self.ctx)
+        run = self.run_of(rec)
+        self.assertTrue(json.loads(self.reach_file(run).read_bytes())["armed"])
+        return rec, run
+
+    def was_put_back(self, run):
+        urun = "u" + run[1:]
+        lines = self.lines(run) + self.lines(urun)
+        self.assertEqual([(x["run"], x["outcome"], x.get("reach"), x.get("crashed"), x.get("reason")) for x in lines],
+                         [(run, "failed", "undone", True, None),
+                          (urun, "undone", None, None, "root stopped before it was finished")])
+        res = logs.read_result(self.ctx, run)
+        self.assertEqual((res["state"], res["undo_ran"], res["undo_ok"], res["sentence"]),
+                         ("undone", True, True, CLOSE + " was put back: root stopped before it was finished."))
+        self.assertEqual([(a["kind"], a["sentence"]) for a in self.attention()],
+                         [("put-back", CLOSE + " was put back: root stopped before it was finished")])
+        self.assertFalse(self.reach_file(run).exists())
+        self.assertEqual(self.ran().count(urun), 1)
+        self.chain_ok()
+
+    def test_the_file_and_the_timer_come_before_the_script(self):
+        seen, real = [], runner.run_entry
+
+        def run_entry(ctx, entry, run, *args):
+            doc = json.loads(self.reach_file(run).read_bytes())
+            seen.append((doc["armed"], doc["final"], doc["pending"]["outcome"], self.timer("start", run)))
+            return real(ctx, entry, run, *args)
+        with mock.patch.object(runner, "run_entry", run_entry):
+            _, run = self.closed()
+        self.assertEqual(seen, [(True, None, "failed", 1)])
+        doc = json.loads(self.reach_file(run).read_bytes())
+        self.assertEqual((doc["armed"], doc["pending"]["outcome"]), (False, "done"))
+        self.assertNotIn("crashed", doc["pending"])
+
+    def test_killed_in_the_script_is_put_back_by_whoever_comes_next(self):
+        """At once: its deadline does not matter, because nobody knows how far the script came."""
+        for how in ("start", "tick", "boot"):
+            for after in (True, False):
+                with self.subTest(how=how, after_the_script=after):
+                    self.setUp()
+                    _, run = self.killed(after)
+                    self.at(1)
+                    if how == "start":
+                        self.start()
+                    elif how == "tick":
+                        self.tick(run)
+                    else:
+                        self.assertEqual(reach.boot(self.ctx), 0)
+                    self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")       # it did, not the start below
+                    if how != "start":
+                        self.start()                     # the record is a leftover now, and it never runs again
+                    self.was_put_back(run)
+                    self.assertEqual(self.folder("work"), [])
+
+    def test_a_real_kill_while_the_script_runs(self):
+        """SIGKILL to the start and its script, as the end of a unit or a power cut does it."""
+        mark = self.ctx.lib / "started"
+        self.scripts(close_media_lan="#!/bin/sh\necho $$ > %s.new && mv %s.new %s\necho ZEUS_STAGE=change\nsleep 30\n"
+                     % (mark, mark, mark))
+        rec = self.close.record()
+        self.put(rec)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                runner.start(self.ctx)
+            finally:
+                os._exit(1)
+        end = time.monotonic() + 8
+        while not mark.exists() and time.monotonic() < end:
+            time.sleep(0.02)
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        os.killpg(int(mark.read_text()), signal.SIGKILL)
+        self.start()
+        self.was_put_back(self.run_of(rec))
+
+    def test_a_check_in_does_not_keep_a_change_that_was_cut_off(self):
+        """Root's files broken, so the put-back must wait: the check-in still keeps nothing."""
+        _, run = self.killed()
+        os.chmod(self.ctx.etc / "config.json", 0o666)
+        self.put(self.close.check_in(run))
+        self.start()
+        self.assertEqual(self.lines(run)[-1]["reason"], "check-in-refused")
+        self.assertTrue(self.reach_file(run).exists())
+        self.assertEqual(logs.read_result(self.ctx, run)["sentence"],
+                         "Root stopped while This action ran, so it may be half done; it will be put back.")
+        os.chmod(self.ctx.etc / "config.json", 0o644)
+        self.tick(run)
+        self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+
+    def test_a_game_does_not_delay_this_put_back(self):
+        """Design §16.7: after a crash the change comes off at once; the 15 minutes of a game are for every other one."""
+        for how in ("tick", "start", "boot"):
+            with self.subTest(how):
+                self.setUp()
+                self.game()
+                with mock.patch.object(runner.games, "running", return_value=None):     # the game began after the check
+                    _, run = self.killed()
+                if how == "tick":
+                    self.tick(run)
+                elif how == "start":
+                    self.start()
+                else:
+                    self.assertEqual(reach.boot(self.ctx), 0)
+                self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+
+    def test_a_running_start_is_not_taken_for_a_dead_one(self):
+        """A tick that comes while the script still runs finds lib/lock held and does nothing."""
+        real = runner.run_entry
+
+        def run_entry(ctx, entry, run, *args):
+            self.tick(run)
+            return real(ctx, entry, run, *args)
+        with mock.patch.object(runner, "run_entry", run_entry):
+            _, run = self.closed()
+        self.waits(run)
+        self.assertEqual(self.ran(), [run])
+
+    def test_a_run_that_ends_otherwise_leaves_no_wait(self):
+        cases = {"stopped": "#!/bin/sh\nexit 2\n", "failed": "#!/bin/sh\necho ZEUS_STAGE=change\nexit 3\n"}
+        for state_word, script in cases.items():
+            with self.subTest(state_word):
+                self.setUp()
+                self.scripts(close_media_lan=script)
+                _, run = self.closed()
+                self.assertEqual(logs.read_result(self.ctx, run)["state"], state_word)
+                self.assertEqual(reach.waiting(self.ctx), [])
+                self.assertEqual((self.timer("start", run), self.timer("stop", run)), (1, 1))
+                self.at(700)
+                self.tick(run)
+                self.start()
+                self.assertEqual(self.lines(run)[0]["outcome"], state_word)
+                self.assertEqual(len(self.lines(run)), 1)
+
+    def test_a_script_that_changed_at_the_last_moment_leaves_no_wait(self):
+        real = runner.script_matches
+        answers = [True, False]
+        with mock.patch.object(runner, "script_matches", lambda *a: answers.pop(0) if answers else real(*a)):
+            _, run = self.closed()
+        self.assertEqual(logs.read_result(self.ctx, run)["state"], "stopped")
+        self.assertEqual(reach.waiting(self.ctx), [])
+
+    def test_an_entry_that_cannot_cut_off_is_never_armed(self):
+        rec = Phone(self.ctx).record()
+        self.put(rec)
+        with mock.patch.object(reach, "arm", side_effect=AssertionError):
+            self.start()
+        self.assertEqual(self.result(rec)["state"], "done")
+
+
+class BootClock:
+    """A fake ctx.boot: this boot's id and seconds since it began, moved by the test, never by the wall clock."""
+
+    def __init__(self, t=5000.0):
+        self.id, self.t = "boot-one", t
+
+    def __call__(self):
+        return (self.id, self.t)
+
+
+class ClockTest(ReachCase):
+    """Z3: a deadline counts on the wall clock and on the seconds since this boot; whichever passes first counts."""
+
+    def setUp(self):
+        super().setUp()
+        self.boot = self.ctx.boot = BootClock()
+
+    def later(self, seconds, wall=None):
+        self.boot.t += seconds
+        self.ctx.now.t += seconds if wall is None else wall
+
+    def test_a_wall_clock_set_back_does_not_put_back_late(self):
+        _, run = self.closed()
+        self.later(599, wall=-3600)
+        self.tick(run)
+        self.waits(run)
+        self.later(1)
+        self.tick(run)
+        self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+
+    def test_a_wall_clock_set_back_keeps_no_late_check_in(self):
+        _, run = self.closed()
+        self.later(700, wall=-3600)
+        os.chmod(self.ctx.etc / "config.json", 0o666)          # no put-back runs, so the wait is still there
+        self.put(self.close.check_in(run))
+        self.start()
+        self.assertEqual(self.lines(run)[-1]["reason"], "check-in-refused")
+
+    def test_a_wall_clock_set_ahead_puts_back_early_never_late(self):
+        _, run = self.closed()
+        self.later(10, wall=3600)
+        self.tick(run)
+        self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+
+    def test_another_boot_s_seconds_say_nothing(self):
+        """After a restart the boot clock starts again, so only the wall clock counts for an older wait."""
+        _, run = self.closed()
+        self.boot.id, self.boot.t = "boot-two", 99999.0
+        self.at(100)
+        self.tick(run)
+        self.waits(run)
+        self.at(600)
+        self.tick(run)
+        self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+
+    def test_a_game_delays_by_15_minutes_whatever_the_wall_clock_does(self):
+        for wall in (-7200, -120, 0):
+            with self.subTest(wall=wall):
+                self.setUp()
+                _, run = self.closed()
+                self.game()
+                self.later(600)
+                self.tick(run)                       # sees the game: the 15 minutes start
+                self.later(450)
+                self.tick(run)
+                self.later(449, wall=449 + wall)
+                self.tick(run)
+                self.waits(run)
+                self.later(1)
+                self.tick(run)
+                self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+
+    def test_a_game_wait_without_a_boot_clock_starts_again_when_the_clock_goes_back(self):
+        self.ctx.boot = lambda: None
+        _, run = self.closed()
+        self.game()
+        self.at(600)
+        self.tick(run)
+        self.at(300)                                 # set back: the 15 minutes count again from here
+        self.tick(run)
+        self.waits(run)
+        self.assertEqual(json.loads(self.reach_file(run).read_bytes())["game_wait_start"], self.t0 + 300)
+        self.put(self.close.check_in(run))           # the deadline had passed, and it stays so
+        self.start()
+        self.assertEqual(self.lines(run)[-1]["reason"], "check-in-refused")
+        self.at(1199)
+        self.tick(run)
+        self.waits(run)
+        self.at(1200)
+        self.tick(run)
+        self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+
+    def test_the_real_boot_clock_moves_and_names_its_boot(self):
+        from zeus_root.ctx import boot_clock
+        first, second = boot_clock(), boot_clock()
+        self.assertEqual(first[0], second[0])
+        self.assertGreater(len(first[0]), 30)
+        self.assertGreaterEqual(second[1], first[1])
+        self.assertIsNone(boot_clock("/nonexistent"))
+
+    def test_a_restart_with_the_clock_behind(self):
+        """A dead clock battery, or another system that sets local time: at most the full 10 minutes from the restart."""
+        for how in ("boot", "tick"):
+            with self.subTest(how):
+                self.setUp()
+                _, run = self.closed()
+                self.boot.id, self.boot.t = "boot-two", 30.0
+                self.at(-25200)
+                self.assertEqual(reach.boot(self.ctx), 0) if how == "boot" else self.tick(run)
+                self.waits(run)
+                self.later(599)
+                self.tick(run)
+                self.waits(run)
+                self.later(1)
+                self.tick(run)
+                self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+
+    def test_a_put_back_that_waited_for_a_game_goes_on_after_a_restart(self):
+        _, run = self.closed()
+        self.game()
+        self.later(601)
+        self.tick(run)
+        self.boot.id, self.boot.t = "boot-two", 30.0
+        self.at(-25200)
+        self.assertEqual(reach.boot(self.ctx), 0)
+        self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+
+    def test_the_real_ctx_has_the_clock_and_the_pause(self):
+        from zeus_root import ctx
+        account = mock.Mock(pw_uid=990, gr_gid=990)
+        with mock.patch("pwd.getpwnam", return_value=account), mock.patch("grp.getgrnam", return_value=account):
+            c = ctx.Ctx.system()
+        self.assertEqual((c.boot, c.fail_pause_s), (ctx.boot_clock, 10))
+        self.assertAlmostEqual(c.boot()[1], time.clock_gettime(time.CLOCK_BOOTTIME), delta=5)
+
+
+class OrderTest(ReachCase):
+    """Two waits of one pair, which only a start that died can leave: the newest change comes off first, so what is left
+    is the state from before both. PORTS says what the scripts did last."""
+
+    def setUp(self):
+        super().setUp()
+        self.ports = self.ctx.lib / "ports"
+        self.scripts(**{k + "_media_lan": "#!/bin/sh\necho ZEUS_STAGE=change\necho %s > %s\n" % (k, self.ports)
+                        for k in ("close", "open")})
+
+    def cut_off(self, phone, target, name):
+        rec = phone.record()
+        self.put(rec)
+        real = getattr(target, name)
+
+        def then_die(*args, **kwargs):
+            real(*args, **kwargs)
+            raise Killed(name)
+        with mock.patch.object(target, name, then_die), self.assertRaises(Killed):
+            runner.start(self.ctx)
+        return self.run_of(rec)
+
+    def test_a_second_change_cut_off_in_its_script(self):
+        for how in ("start", "boot", "tick of the older", "tick of the newer"):
+            with self.subTest(how):
+                self.setUp()
+                _, a = self.closed()
+                self.at(300)
+                b = self.cut_off(self.open, runner, "run_entry")
+                self.at(700)                                        # by now both are due
+                if how == "start":
+                    self.start()
+                elif how == "boot":
+                    self.assertEqual(reach.boot(self.ctx), 0)
+                else:
+                    for run in ((a, b) if "older" in how else (b, a)):
+                        self.tick(run)
+                self.assertEqual(self.ports.read_text(), "open\n")
+                self.assertEqual([logs.read_result(self.ctx, x)["state"] for x in (a, b)], ["undone", "undone"])
+                self.assertEqual(reach.waiting(self.ctx), [])
+
+    def test_a_start_that_dies_before_it_supersedes(self):
+        """The newer run's own wait is on disk by then; whoever comes next supersedes the older one."""
+        for how in ("start", "boot", "tick"):
+            with self.subTest(how):
+                self.setUp()
+                _, a = self.closed()
+                self.at(300)
+                b = self.cut_off(self.open, reach, "begin")
+                self.at(700)
+                if how == "tick":
+                    self.tick(a)
+                elif how == "boot":
+                    self.assertEqual(reach.boot(self.ctx), 0)
+                else:
+                    self.start()
+                self.assertEqual(logs.read_result(self.ctx, a)["state"], "superseded")
+                self.waits(b)
+                self.put(self.open.check_in(b))
+                self.start()
+                self.assertEqual((logs.read_result(self.ctx, b)["state"], self.ports.read_text()), ("done", "open\n"))
+
+    def test_a_start_that_dies_before_it_says_waiting(self):
+        """The script ended well, so nothing is half done: the phone can still check in."""
+        run = self.cut_off(self.close, reach, "_write_wait")          # armed: put back
+        self.start()
+        self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+        real = logs.write_result
+
+        def die(ctx, run, **f):
+            if f.get("state") == "waiting":
+                raise Killed("before the result")
+            return real(ctx, run, **f)
+        self.at(300)
+        rec = self.close.record()
+        self.put(rec)
+        with mock.patch.object(logs, "write_result", die), self.assertRaises(Killed):
+            runner.start(self.ctx)
+        self.start()
+        self.waits(self.run_of(rec))
+        self.put(self.close.check_in(self.run_of(rec)))
+        self.start()
+        self.assertEqual(self.result(rec)["state"], "done")
+
+
+class TroubleTest(ReachCase):
+    """What must not stop a put-back, and what must stop a change before it starts (Z3 review)."""
+
+    def test_no_script_without_its_timer(self):
+        real = self.ctx.cmd
+        self.ctx.cmd = lambda argv, t: CmdResult(1, "", "") if argv[1:2] == ["start"] else real(argv, t)
+        rec, run = self.closed()
+        self.assertEqual((self.ran(), reach.waiting(self.ctx)), ([], []))
+        self.assertEqual((self.line(rec)["outcome"], self.line(rec)["reason"]), ("stopped", "no-watch"))
+        self.assertIn("Nothing ran", logs.read_result(self.ctx, run)["sentence"])
+        self.assertEqual(self.kinds(), ["watcher-failed"])
+
+    def test_no_script_when_the_wait_cannot_be_written(self):
+        real = state.write_file
+
+        def full(path, *args, **kwargs):
+            if path.parent.name == "reach":
+                raise OSError(28, "No space left on device")
+            return real(path, *args, **kwargs)
+        with mock.patch.object(state, "write_file", full):
+            _, run = self.closed()
+        self.assertEqual((self.ran(), logs.read_result(self.ctx, run)["state"]), ([], "stopped"))
+
+    def test_nothing_the_gate_can_do_to_its_folders_holds_a_put_back(self):
+        for how in ("start", "tick", "boot"):
+            with self.subTest(how):
+                self.setUp()
+                _, run = self.closed()
+                os.chmod(self.ctx.run / "inbox", 0o755)
+                self.at(601)
+                if how == "tick":
+                    self.tick(run)
+                elif how == "boot":
+                    self.assertEqual(reach.boot(self.ctx), 0)
+                else:
+                    self.start()
+                self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+
+    def test_a_log_that_cannot_be_opened(self):
+        """A full disk: the undo runs without its log."""
+        _, run = self.closed()
+        os.mkdir(self.ctx.log / ("run-u%s.log" % run[1:]))         # an open that fails, for root too
+        self.at(600)
+        self.tick(run)
+        res = logs.read_result(self.ctx, run)
+        self.assertEqual((res["state"], res["undo_ran"], res["undo_ok"]), ("undone", True, True))
+
+    def test_lines_that_cannot_be_written(self):
+        """The undo runs once, the page is told at once, and the lines follow when there is room again."""
+        _, run = self.closed()
+        self.at(600)
+        with mock.patch.object(logs, "_append", side_effect=OSError(28, "No space left on device")):
+            for _ in range(3):
+                with self.assertRaises(OSError):
+                    reach.tick(self.ctx, run)
+        self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+        self.assertEqual(self.script_log("u" + run[1:]).count("open u"), 1)
+        self.tick(run)
+        self.put_back_lines(run, "no check-in")
+        self.assertEqual(self.script_log("u" + run[1:]).count("open u"), 1)
+        self.assertEqual(self.kinds(), ["put-back"])
+
+    def test_nothing_at_all_can_be_written_to_the_disk(self):
+        """Not even the note that the undo ran: the result in /run still knows it, so it is not run at every tick."""
+        full = OSError(28, "No space left on device")
+        for armed in (False, True):
+            with self.subTest(armed=armed):
+                self.setUp()
+                _, run = self.closed()
+                if armed:
+                    doc = json.loads(self.reach_file(run).read_bytes())
+                    state.write_file(self.reach_file(run), canon.canonical(dict(doc, armed=True)), 0o600)
+                self.at(600)
+                with mock.patch.object(logs, "_append", side_effect=full), mock.patch.object(reach, "_save", side_effect=full):
+                    for _ in range(4):
+                        with self.assertRaises(OSError):
+                            reach.tick(self.ctx, run)
+                self.assertEqual(self.script_log("u" + run[1:]).count("open u"), 1)
+                self.tick(run)
+                self.assertFalse(self.reach_file(run).exists())
+                self.assertEqual(self.script_log("u" + run[1:]).count("open u"), 1)
+                self.assertEqual(len(self.lines(run) + self.lines("u" + run[1:])), 2)
+
+    def test_a_run_whose_log_cannot_be_opened_never_started(self):
+        """So there is nothing to put back, and the page is told so."""
+        rec = self.close.record()
+        run = self.run_of(rec)
+        os.mkdir(self.ctx.log / ("run-%s.log" % run))
+        self.put(rec)
+        with self.assertRaises(OSError):
+            runner.start(self.ctx)
+        self.assertFalse(self.reach_file(run).exists())
+        res = logs.read_result(self.ctx, run)
+        self.assertEqual((res["state"], res["undo_ran"]), ("stopped", None))
+        self.assertIn("Nothing ran", res["sentence"])
+        self.start()
+        self.assertEqual(self.ran(), [run])                       # the folder in the place of its log; no undo either
+
+    def test_a_failed_change_is_undone_once_when_its_line_cannot_be_written(self):
+        self.scripts(close_media_lan="#!/bin/sh\necho ZEUS_STAGE=change\nexit 1\n")
+        self.close = Phone(self.ctx, action="close-media-lan")
+        rec = self.close.record()
+        run = self.run_of(rec)
+        self.put(rec)
+        with mock.patch.object(logs, "_append", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                runner.start(self.ctx)
+        self.start()
+        self.assertEqual(self.script_log("u" + run[1:]).count("open u"), 1)
+        self.assertFalse(self.reach_file(run).exists())
+
+    def test_results_after_a_restart_name_their_action(self):
+        for how, word in (("put back", "undone"), ("kept", "done")):
+            with self.subTest(how):
+                self.setUp()
+                _, run = self.closed()
+                (self.ctx.run / "results" / (run + ".json")).unlink()
+                if how == "kept":
+                    self.put(self.close.check_in(run))
+                else:
+                    self.at(700)
+                self.start()
+                res = logs.read_result(self.ctx, run)
+                self.assertEqual((res["state"], res["action"]), (word, "close-media-lan"))
+
+    def test_an_old_flood_does_not_pause_for_ever(self):
+        """Nothing empties the quarantine before a restart, so only what came within the hour counts."""
+        from zeus_root import take
+        for i in range(201):
+            (self.ctx.run / "quarantine" / ("q%d" % i)).write_bytes(b"")
+        self.assertEqual(take.quarantine_count(self.ctx), 201)
+        with mock.patch.object(take.time, "time", return_value=time.time() + 3700):
+            self.assertEqual(take.quarantine_count(self.ctx), 0)
+
+    def test_a_root_side_that_fails_is_heard(self):
+        from zeus_root import cli
+        (self.ctx.lib / "opened.json").write_text("{")
+        self.put(b"x")
+        with mock.patch.object(cli, "_say"):
+            for _ in range(3):
+                self.assertEqual(cli.main(["run"], self.ctx), 1)
+        self.assertEqual(self.kinds(), ["watcher-failed"])
 
 
 if __name__ == "__main__":

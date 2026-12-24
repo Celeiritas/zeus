@@ -1,0 +1,24 @@
+# zeus-root-boot.service: once at every boot (docs/design.md §16.4 step 8): start the timers of the runs that wait, put
+# back those whose time passed or whose start died. After the firewall, because a put-back may change it.
+[Unit]
+Description=Zeus root: look after the runs a restart interrupted
+After=firewalld.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/zeus-root/zeus-root boot
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=true
+ReadWritePaths=-/var/lib/zeus-root -/var/log/zeus-root -/run/zeus-root
+UMask=0022
+KillMode=control-group
+# When root's program dies, its script dies with it, at once: a script that ignored SIGTERM could still change something
+# after the put-back that follows.
+KillSignal=SIGKILL
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

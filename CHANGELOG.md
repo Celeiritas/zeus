@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.0 – 2026-12-24
+The gate and the units of root actions (Z3, zeus-root 0.2.0). Still nothing is installed and nothing runs on a server; Zeus itself is unchanged.
+- **The gate** (`root/zeus_root_gate/`): passes messages between the key page and root's inbox. Every request meets the rules of design §16.4 step 5 in their order: the other end is root's, POST and size, the key page's exact origin, the body, the device and the login, the owner, the limits. Then one of six calls (contract §8c). It hands root whole records only, keeps key refs and never a key id, loads neither `cryptography` nor `zeus`, and ends after two idle minutes.
+- **The units** (`root/units/`): the gate's socket (a file only root can open) and service, the path that starts the runner, the runner, the reach timer and its service, the boot service, the account and the folders. The gate may write to three folders and has no network.
+- **The wait is on disk before the script starts.** A script that can cut the phone off can cut root off too. A start that dies in the middle is put back by the next start, tick or boot. Deadlines, and the delay for a game, also count on the seconds since this boot, so a clock that is set back never makes a put-back late.
+- **After a crash a put-back does not wait for a game.** The owner chose "Put back at once". Every other put-back still waits for one, by at most 15 minutes, except at a restart of the server.
+- **When root's program dies, its script dies with it, at once.** Before, a script that ignored the polite stop could go on after the put-back, so the page said "put back" while the change was half on.
+- **On a disk with no room at all an undo still runs once,** not every minute, and a run whose log cannot be opened is not put back, because it never started.
+- **After a restart the phone can still check in:** the boot writes the result of a wait that goes on again.
+- **A runner that fails every time** waits 10 s before it ends, because its path unit has no start limit.
+- **A socket file, not a port.** Tailscale opens connections to ports for any local program that asks, and those look like Serve's. So the gate listens on `/run/zeus-root/gate.sock`, which only root can open, and `config.json` loses `gateport` (design §16.9; `tests/units/tailscale.sh` tries it against a real tailscaled).
+- **Fixes from the two hostile reviews** (same version, before merge):
+  - **Nothing the gate does holds a put-back up.** Its inbox folders are root's now, and a put-back does not look at them.
+  - **A full disk does not hold one up either.** The undo runs without its log, once, and the page is told at once.
+  - **A clock that is behind after a restart** no longer makes a put-back late.
+  - **Two put-backs of one pair run newest first,** so what is left is the state from before both.
+  - **No script starts when its put-back could not be prepared** (the file or the timer).
+  - **A check-in needs the nonce** of its run, not the public run id.
+  - **"Nothing ran" is never said about a run that ran.** The history keeps runs in sight however many refusals follow.
+  - **A flood pauses for its hour,** not until the next restart, and a root side that fails now buzzes.
+  - **The gate's socket survives** a gate that cannot start.
+- **`scripts/build-root.sh`** builds the two programs as one file each. **`tests/units/run.sh`** runs the units under a real, throwaway systemd (needs root).
+
 ## 0.8.4 – 2026-12-24
 - **The Throne page is built again only for news.** Every look at Zeus (each 15 seconds, and after each button) replaced all cards even when nothing had changed, because the time of the look counted as a change. A press at that moment could be lost, and the keyboard focus could fall off the page. Now the cards stay, and the times on them ("3 h ago") move on in place.
 - **A Deploy armed by a click** (a screen reader's or a switch's) and a button under a finger are not replaced by news about something else, for 10 seconds at most. Before, the armed Deploy went back to its start within 2 seconds while another program deployed, so the second click could not confirm.

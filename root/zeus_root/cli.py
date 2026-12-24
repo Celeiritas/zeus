@@ -7,13 +7,18 @@ zeus-root-reach@<run>.service and zeus-root-boot.service. Before anything else i
 from constants (Ctx.system()). Tests pass their own Ctx and keep their environment.
 
 Exit codes: 0 done (a refusal is an answer, not an error) · 1 failed (not root, not installed, a state file that does
-not read back, root's own files broken for a tick or boot, lib/lock held elsewhere at boot) · 2 usage.
+not read back, root's own files broken for a tick or boot, lib/lock held elsewhere at boot) · 2 usage. A `run` that
+failed waits ctx.fail_pause_s first: its path unit starts it again at once while the inbox is not empty, and that unit
+has no start limit (one would stop every root action until somebody restarts it), so the pause is what keeps a start
+that fails every time from spinning.
 """
+import contextlib
 import os
 import sys
+import time
 
 from . import __version__, logs
-from .ctx import COMMAND_PATH, Ctx
+from .ctx import COMMAND_PATH, FAIL_PAUSE_S, Ctx
 
 USAGE = "usage: zeus-root run | reach-tick <run> | boot | version"
 
@@ -48,6 +53,8 @@ def main(argv, ctx=None):
             ctx = Ctx.system()
         except RuntimeError as e:
             _say(str(e))
+            if cmd == "run":
+                time.sleep(FAIL_PAUSE_S)
             return 1
     from . import reach, runner
     try:
@@ -58,4 +65,9 @@ def main(argv, ctx=None):
         return reach.boot(ctx)
     except Exception as e:     # the unit fails, and Elaia's watch shows it; the message never quotes a record
         _say("%s failed: %s: %s" % (cmd, type(e).__name__, e))
+        with contextlib.suppress(Exception):    # and the owner hears it, once an hour at most
+            logs.attention(ctx, "watcher-failed", "Zeus's root side failed (%s, %s); root changes may not run until it "
+                           "is looked at" % (cmd, type(e).__name__), None)
+        if cmd == "run" and ctx.fail_pause_s:
+            time.sleep(ctx.fail_pause_s)
         return 1

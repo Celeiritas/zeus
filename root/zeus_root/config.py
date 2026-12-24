@@ -62,13 +62,12 @@ class Config:
     rp_id: str
     origin: str
     keyport: int
-    gateport: int
     page_dir: str
     games: tuple
     reach_game_max_s: int = 900
 
 
-CONFIG_SCHEMA = {"rp_id": str, "origin": str, "keyport": int, "gateport": int, "page_dir": str, "games": list,
+CONFIG_SCHEMA = {"rp_id": str, "origin": str, "keyport": int, "page_dir": str, "games": list,
                  "reach_game_max_s": int}
 
 
@@ -86,14 +85,12 @@ def load_config(ctx):
         canon.require(obj, CONFIG_SCHEMA)
     except canon.Malformed as e:
         raise ConfigInvalid("config.json: " + str(e)) from None
-    rp_id, keyport, gateport = obj["rp_id"], obj["keyport"], obj["gateport"]
+    rp_id, keyport = obj["rp_id"], obj["keyport"]
     if not HOST_RE.fullmatch(rp_id):
         raise ConfigInvalid("config.json: rp_id is not a lowercase host name")
     if not 1025 <= keyport <= 65535 or keyport in FUNNEL_PORTS:
         raise ConfigInvalid("config.json: keyport is 1025..65535 and not 8443 or 10000 (Funnel could put the key page "
                             "on the internet; and every Serve path on 443 is one origin)")
-    if not 0 < gateport < 1024 or gateport == keyport:
-        raise ConfigInvalid("config.json: gateport is below 1024 (only systemd can bind it)")
     if obj["origin"] != "https://%s:%d" % (rp_id, keyport):
         raise ConfigInvalid("config.json: origin must be exactly https://<rp_id>:<keyport>")
     page = PurePosixPath(obj["page_dir"])
@@ -103,7 +100,7 @@ def load_config(ctx):
         raise ConfigInvalid("config.json: games are process names")
     if not 0 <= obj["reach_game_max_s"] <= 3600:
         raise ConfigInvalid("config.json: reach_game_max_s is 0..3600")
-    return Config(rp_id=rp_id, origin=obj["origin"], keyport=keyport, gateport=gateport, page_dir=obj["page_dir"],
+    return Config(rp_id=rp_id, origin=obj["origin"], keyport=keyport, page_dir=obj["page_dir"],
                   games=tuple(obj["games"]), reach_game_max_s=obj["reach_game_max_s"])
 
 
@@ -287,7 +284,7 @@ def save_labels(ctx, keys, actions):
 
 def _rules(ctx):
     """(path, folder?, owner uid, group gid or None, exact mode or None = 'no write for group or others', required)."""
-    root, gate, gid = ctx.root_uid, ctx.gate_uid, ctx.gate_gid
+    root, gid = ctx.root_uid, ctx.gate_gid
     return [(ctx.etc, True, root, None, None, True),
             (ctx.etc / "config.json", False, root, None, 0o644, True),
             (ctx.etc / "actions.json", False, root, None, 0o644, True),
@@ -295,8 +292,8 @@ def _rules(ctx):
             (ctx.etc / "owners.json", False, root, gid, 0o640, True),
             (ctx.etc / "labels.json", False, root, None, 0o644, False),
             (ctx.run, True, root, None, None, True),
-            (ctx.run / "inbox", True, gate, None, 0o700, True),
-            (ctx.run / "enrol", True, gate, None, 0o700, True),
+            (ctx.run / "inbox", True, root, gid, 0o770, True),
+            (ctx.run / "enrol", True, root, gid, 0o770, True),
             (ctx.run / "work", True, root, None, 0o700, True),
             (ctx.run / "quarantine", True, root, None, 0o700, True),
             (ctx.run / "results", True, root, None, 0o755, True),
@@ -328,11 +325,15 @@ def _check(path, folder, uid, gid, mode, required):
     return [str(path) + ": " + "; ".join(problems)] if problems else []
 
 
-def file_problems(ctx):
+def file_problems(ctx, gate_folders=True):
     """One line per path that breaks the rules of design §16.3 (owner, group, mode, no links; every script in
-    actions/ a regular root-owned file nobody else can write). [] means every rule holds. Linux only."""
+    actions/ a regular root-owned file nobody else can write). [] means every rule holds. Linux only.
+    gate_folders=False leaves out the inbox and enrol/, the two folders the gate can reach: a put-back uses neither, so
+    nothing that happens to them may hold one up (Z3 review)."""
     problems = []
     for rule in _rules(ctx):
+        if not gate_folders and rule[0] in (ctx.run / "inbox", ctx.run / "enrol"):
+            continue
         problems += _check(*rule)
     try:
         with os.scandir(ctx.libexec / "actions") as it:

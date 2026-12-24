@@ -10,6 +10,9 @@ TS_PERMIT_CERT_UID is read from tailscaled's environment as it runs (/proc/<Main
 `Environment=` and `EnvironmentFile=` set: Tailscale's own unit reads /etc/default/tailscaled, the documented place for
 it (review S2). Serve status keys other than the ones below, and any foreground session or service, are refused.
 
+`/api` goes to the gate's socket file, which only root can open. A port would not do: tailscaled opens TCP connections for
+any local program that asks, and the gate could not tell those from Serve's (design §16.9).
+
 The JSON shapes are those of Tailscale's `ipn.ServeConfig` (`TCP`, `Web`, `AllowFunnel`) and of `tailscale debug
 prefs` (`OperatorUser`), written from memory; the install's self-test (Z5) confirms them on {{SERVER}}. Anything that
 does not read as expected is a refusal (fail closed).
@@ -17,6 +20,7 @@ does not read as expected is a refusal (fail closed).
 import re
 
 from . import canon
+from .ctx import GATE_SOCKET
 
 TAILSCALE = "/usr/bin/tailscale"
 SYSTEMCTL = "/usr/bin/systemctl"
@@ -63,7 +67,7 @@ def mapping_problem(status, cfg):
     if [k for k in web if _port_of(k) == port] != [hostport]:
         return "serve-changed"
     site = web[hostport]
-    want = {"/": {"Path": cfg.page_dir}, "/api": {"Proxy": "http://127.0.0.1:%d" % cfg.gateport}}
+    want = {"/": {"Path": cfg.page_dir}, "/api": {"Proxy": "unix:" + GATE_SOCKET}}
     if not isinstance(site, dict) or site.get("Handlers") != want:
         return "serve-changed"
     if any(_port_of(k) == port and v is not False for k, v in (funnel or {}).items()):

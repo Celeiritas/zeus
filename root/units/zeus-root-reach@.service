@@ -1,0 +1,21 @@
+# zeus-root-reach@.service: one look at a run that waits for the phone (docs/design.md §16.4 step 8), once a minute from
+# its timer. The same sandbox as zeus-root-run.service, because it may run a put-back's script.
+[Unit]
+Description=Zeus root: does run %i still wait for the phone?
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/zeus-root/zeus-root reach-tick %i
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=true
+ReadWritePaths=-/var/lib/zeus-root -/var/log/zeus-root -/run/zeus-root
+UMask=0022
+KillMode=control-group
+# When root's program dies, its script dies with it, at once: a script that ignored SIGTERM could still change something
+# after the put-back that follows.
+KillSignal=SIGKILL
+TimeoutStartSec=900

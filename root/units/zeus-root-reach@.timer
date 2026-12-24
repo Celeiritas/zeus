@@ -1,0 +1,9 @@
+# zeus-root-reach@.timer: the heartbeat of one waiting run. The deadline itself is on disk; root starts this timer
+# before the script, again when the wait begins and at every boot, and stops it when the wait ends. Never enabled.
+[Unit]
+Description=Zeus root: look at run %i once a minute
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=1min
+AccuracySec=10s

@@ -1,0 +1,11 @@
+# zeus-root-run.path: start root's runner whenever the inbox holds anything (docs/design.md §16.4 step 6). A kernel
+# watch: nothing of zeus-root runs while the inbox is empty. The runner empties the inbox at every start.
+[Unit]
+Description=Zeus root: a record waits in the inbox
+
+[Path]
+DirectoryNotEmpty=/run/zeus-root/inbox
+Unit=zeus-root-run.service
+
+[Install]
+WantedBy=paths.target
