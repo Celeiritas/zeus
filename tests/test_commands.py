@@ -340,7 +340,9 @@ class CommandsTest(unittest.TestCase):
             self.assertEqual(doc["deploying"], [], reason)
             self.assertEqual([(r["state"], r["reason"]) for r in doc["history"]], [("failed", reason)])
             self.assertEqual(self.store.read(rec["id"])["state"], state, "reading changes no record")
-        with queue.Lock(self.data / "lock"):                   # a deploy-run holds this for as long as it lives
+        with queue.Lock(self.data / "lock"):                   # another deploy holds this one
+            self.assertEqual(commands.status(self.store, self.cfg, now=NOW + timedelta(hours=1))["deploying"], [])
+        with queue.Lock(self.store.run_lock(rec["id"])):       # its own deploy-run holds this for as long as it lives
             doc = commands.status(self.store, self.cfg, now=NOW + timedelta(hours=1))
         self.assertEqual(([r["id"] for r in doc["deploying"]], doc["history"]), ([rec["id"]], []))
 

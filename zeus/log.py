@@ -57,7 +57,11 @@ def path(store, kind="approvals", when=None):
 
 def append(store, entry, kind="approvals", when=None):
     """Sign the entry and append it as one line to this month's file. Returns the signed entry."""
-    signed = sign(entry)
+    return add(store, sign(entry), kind, when)
+
+
+def add(store, signed, kind="approvals", when=None):
+    """Append an entry that is signed already."""
     p = path(store, kind, when)
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, "a", encoding="utf-8") as f:

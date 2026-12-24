@@ -196,7 +196,7 @@ A `server` plugin shipped in `plugin/`, installed to `~/.config/argus-ui/plugins
 - **Install 4.36.0 again**, under Deployed now, for a program whose running version is the one Zeus deployed last and that has no request waiting. Zeus no longer asks about that commit by himself (§3), so this is the way to ask for it: a tap makes a request (`zeus request <repo> --again`), and the hold on its card is still the yes.
 - **Repeat requests** (`refused` because the commit is already installed or already waits) are neither news nor a failure: they are left out of All and Failed and sit folded at the end of History, "Details: 2 repeat requests". They have their own 60 rows, so they never push out what happened.
 - **A running deploy names what would come back:** "If it fails after the install, Zeus puts 4.33.0 back.", or that there is nothing to put back. While it runs, the program's row says so and offers neither Roll back nor Install again.
-- **A deploy that was cut off** (a reboot, a kill) is not shown as running for ever: the page looks whether Zeus's lock is held (`docs/contract.md` §2), and otherwise lists it in History as failed, "the deploy was cut off before it ended".
+- **A deploy that was cut off** (a reboot, a kill) is not shown as running for ever: the page looks whether that deploy still holds its own lock (`docs/contract.md` §2), and otherwise lists it in History as failed, "the deploy was cut off before it ended".
 
 ## 10. Resource use on the server
 | When | What runs | Cost |

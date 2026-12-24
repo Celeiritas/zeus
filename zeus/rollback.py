@@ -50,13 +50,16 @@ def rollback(store, cfg, name, who, sha=None, now=None, out=None, confirm=None):
         out("zeus rollback: cancelled; nothing was done.")
         return 1
     store.make_folders()
-    rid = store.new_id(key.split("/")[-1] + "-rollback", prev["sha"][:7], now)
-    rec = {"id": rid, "action": "rollback", "state": queue.PENDING, "repo": key, "sha": prev["sha"],
+    rec = {"id": None, "action": "rollback", "state": queue.PENDING, "repo": key, "sha": prev["sha"],
            "previous": live["sha"], "subject": "Roll back to %s" % (prev.get("version") or prev["sha"][:7]),
            "version": prev.get("version") or "", "from": {"sha": live["sha"], "version": live.get("version")},
            "checks": "none", "changelog": [], "files": None, "rules_changed": [], "seen": queue.stamp(now),
            "expires": queue.stamp(now + timedelta(minutes=EXPIRES_MIN)),
            "verified": {"on_main": None, "at": None}, "approval": None, "deploy": None}
+
+    def take_id():                              # free only while the store's lock is held, until the record is written
+        rec["id"] = store.new_id(key.split("/")[-1] + "-rollback", prev["sha"][:7], now)
+        return rec["id"]
     request = {"action": "rollback", "repo": key, "sha": prev["sha"], "user": who.user, "ip": who.ip,
                "when": queue.stamp(now), "via": who.via}
     janus = approve.Janus(request).run()
@@ -64,7 +67,9 @@ def rollback(store, cfg, name, who, sha=None, now=None, out=None, confirm=None):
     if janus.verdict != "allowed":
         rec["state"] = "refused" if janus.verdict == "refused" else "failed"
         rec["reason"] = ("Janus refused: " if janus.verdict == "refused" else "Janus could not verify: ") + "; ".join(janus.reasons)
-        store.write(rec)
+        with store.lock():
+            take_id()
+            store.write(rec)
         if janus.verdict == "failed":
             alert.raise_("zeus-approve", "alert", "%s: a rollback could not be verified by Janus (%s)"
                          % (key.split("/")[-1], "; ".join(janus.reasons)), now)
@@ -74,15 +79,14 @@ def rollback(store, cfg, name, who, sha=None, now=None, out=None, confirm=None):
     if janus.node:
         by["node"] = janus.node
     try:
-        entry = log.append(store, {"t": queue.stamp(now), "id": rid, "action": "rollback", "repo": key, "sha": prev["sha"],
-                                   "version": rec["version"], "from": rec["from"], "by": by, "janus": "allowed",
-                                   "zeus": version()}, when=now)
+        with store.lock():
+            rid = take_id()
+            approve.write_yes(store, rec, {"t": queue.stamp(now), "id": rid, "action": "rollback", "repo": key,
+                                           "sha": prev["sha"], "version": rec["version"], "from": rec["from"], "by": by,
+                                           "janus": "allowed", "zeus": version()}, now)
     except log.LogError as e:
         out("zeus rollback: " + str(e))
         return 1
-    rec["state"] = "approved"
-    rec["approval"] = {"decision": "approved", "by": by, "at": entry["t"], "janus": "allowed", "sig": entry["sig"]}
-    store.write(rec)
     ok, text = approve.start_deploy(rid)
     rec["deploy"] = {"started": ok, "unit" if ok else "error": text, "at": queue.stamp(queue.now_local())}
     store.note(rec)

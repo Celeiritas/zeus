@@ -4,6 +4,7 @@ approval is a signed line in the log; it fetches main of the allowlisted url aga
 out exactly that commit (detached, hooks off, no submodules), runs that commit's scripts/deploy.sh --no-pull, waits for
 the health check from the fixed list, and records the result. A failure before ZEUS_STAGE=install holds (nothing was
 changed); one after it puts back what was live before, once (docs/design.md §6, issue #9)."""
+import contextlib
 import json
 import os
 import shutil
@@ -363,115 +364,136 @@ def run(store, cfg, rid, out=None):
     """The whole deploy (or hand rollback) of one approved record. Returns 0 deployed · 1 failed, rolled back or refused.
     A failure before ZEUS_STAGE=install changed nothing: the record is failed and Zeus holds. A failure after it, a
     timeout, or a health check that never passes puts back what was live before this run (way_back), once.
-    Zeus never retries on his own."""
+    Zeus never retries on his own. A request the owner declined before its turn came ends quietly, with 0."""
     out = out or (lambda s: None)
-    with queue.Lock(store.data / "lock"):
-        close_cut_off(store)
-        rec = store.read(rid)
-        if rec is None:
-            out("zeus deploy-run: no request %s." % rid)
-            return 1
-        if rec["state"] != "approved":
-            out("zeus deploy-run: %s is %s, not approved; nothing was run." % (rid, rec["state"]))
-            return 1
-        if not approved_in_log(store, rec):
-            out("zeus deploy-run: %s has no signed approval in the log; nothing was run." % rid)
-            return 1
-        runlog = RunLog(store, rid)
-        say = lambda t: (runlog.zeus(t), out(t))
-        repo = cfg.repos.get(rec["repo"]) if cfg else None
-        rollback = rec.get("action") == "rollback"
-        stage, noted, started = False, False, queue.now_local()
-        st = read_state(store, rec["repo"])
-        live, back_to = st["deployed"], way_back(st, rec["sha"])   # what runs now; what a failure puts back
-        rec["state"] = "deploying"
-        rec["deploy"] = dict({"unit": "zeus-deploy-" + rid}, **(rec.get("deploy") or {}))
-        rec["deploy"].update(started=True, run_started=queue.stamp(started), log=config.short(runlog.path))
-        advance(store, rec)
+    if store.read(rid) is None:
+        out("zeus deploy-run: no request %s." % rid)
+        return 1
+    with queue.Lock(store.run_lock(rid)):       # first its own: the sign that this run lives, also while it waits
         try:
-            if repo is None:
-                raise Failed("%s is not in repos.json; nothing was run." % rec["repo"])
-            if not rollback and (rec.get("kind") == config.STAGED) != repo.staged:
-                raise Failed("%s changed kind in repos.json since this request; nothing was run." % rec["repo"])
-            shape, value = check_health_config(repo)
-            if rollback:
-                prev = st["previous"] or {}
-                if prev.get("sha") != rec["sha"]:
-                    raise Failed("the previous commit of %s is no longer %s (something was deployed since the rollback "
-                                 "was approved); nothing was run." % (rec["repo"], rec["sha"][:7]))
-                say("rolling %s back to %s (%s)" % (rec["repo"], rec["version"] or "", rec["sha"][:7]))
-            else:
-                say("deploying %s %s (%s)" % (rec["repo"], rec["version"] or "", rec["sha"][:7]))
-            noted = begin(store, rec)
-            if repo.staged:
-                stage = attempt_staged(store, repo, rec, live, rollback, shape, value, cfg, runlog, say)
-            else:
-                path, ver = checkout(store, repo, rec, say, on_main=not rollback)
-                stage = attempt(path, rec, ver, shape, value, cfg, runlog, say)
-        except Failed as e:
-            now = queue.now_local()
-            stage = stage or e.after_install
-            rec["deploy"].update(finished=queue.stamp(now), install_stage=stage)
-            name = rec["repo"].split("/")[-1]
-            this = rec["version"] or rec["sha"][:7]
-            if not stage:
-                if noted:
-                    settle(store, rec["repo"])
-                rec["state"], rec["reason"] = "failed", str(e)
-                rec["deploy"]["outcome"] = "failed"
-                advance(store, rec)
-                say("failed before the install began, so nothing was changed; holding: %s" % e)
-                deploy_line(store, rec, "failed", str(e), stage, now)
-                alert.raise_("zeus-deploy", "warn", "%s %s failed before the install; nothing was changed: %s"
-                             % (name, this, e), now)
-                runlog.close()
-                return 1
-            say("failed after the install had begun: %s" % e)
-            back = restore(store, repo, rec, live, back_to, cfg, runlog, say)
-            now = queue.now_local()
-            old = back_to and (back_to.get("version") or back_to["sha"][:7])
-            if back is True:
-                if back_to is not live:          # an install of the live commit once more: the one before it runs now
-                    record_rolled_back(store, rec, back_to, now, back_to.get("approval"))
+            with queue.Lock(store.data / "lock"):
+                return _run(store, cfg, rid, out)
+        finally:
+            with contextlib.suppress(OSError):  # Windows keeps an open file; a leftover means nothing
+                store.run_lock(rid).unlink()
+
+
+def _not_approved(rid, state, out):
+    if state == "declined":
+        out("zeus deploy-run: %s is declined; nothing was run." % rid)
+        return 0
+    out("zeus deploy-run: %s is %s, not approved; nothing was run." % (rid, state))
+    return 1
+
+
+def _run(store, cfg, rid, out):
+    """run(), once it is this run's turn."""
+    close_cut_off(store)
+    rec = store.read(rid)
+    if rec["state"] != "approved":
+        return _not_approved(rid, rec["state"], out)
+    if not approved_in_log(store, rec):
+        out("zeus deploy-run: %s has no signed approval in the log; nothing was run." % rid)
+        return 1
+    runlog = RunLog(store, rid)
+    say = lambda t: (runlog.zeus(t), out(t))
+    repo = cfg.repos.get(rec["repo"]) if cfg else None
+    rollback = rec.get("action") == "rollback"
+    stage, noted, started = False, False, queue.now_local()
+    st = read_state(store, rec["repo"])
+    live, back_to = st["deployed"], way_back(st, rec["sha"])   # what runs now; what a failure puts back
+    rec["state"] = "deploying"
+    rec["deploy"] = dict({"unit": "zeus-deploy-" + rid}, **(rec.get("deploy") or {}))
+    rec["deploy"].update(started=True, run_started=queue.stamp(started), log=config.short(runlog.path))
+    try:
+        advance(store, rec)
+    except queue.Moved as e:                               # declined since the look above
+        runlog.close()
+        return _not_approved(rid, e.state, out)
+    try:
+        if repo is None:
+            raise Failed("%s is not in repos.json; nothing was run." % rec["repo"])
+        if not rollback and (rec.get("kind") == config.STAGED) != repo.staged:
+            raise Failed("%s changed kind in repos.json since this request; nothing was run." % rec["repo"])
+        shape, value = check_health_config(repo)
+        if rollback:
+            prev = st["previous"] or {}
+            if prev.get("sha") != rec["sha"]:
+                raise Failed("the previous commit of %s is no longer %s (something was deployed since the rollback "
+                             "was approved); nothing was run." % (rec["repo"], rec["sha"][:7]))
+            say("rolling %s back to %s (%s)" % (rec["repo"], rec["version"] or "", rec["sha"][:7]))
+        else:
+            say("deploying %s %s (%s)" % (rec["repo"], rec["version"] or "", rec["sha"][:7]))
+        noted = begin(store, rec)
+        if repo.staged:
+            stage = attempt_staged(store, repo, rec, live, rollback, shape, value, cfg, runlog, say)
+        else:
+            path, ver = checkout(store, repo, rec, say, on_main=not rollback)
+            stage = attempt(path, rec, ver, shape, value, cfg, runlog, say)
+    except Failed as e:
+        now = queue.now_local()
+        stage = stage or e.after_install
+        rec["deploy"].update(finished=queue.stamp(now), install_stage=stage)
+        name = rec["repo"].split("/")[-1]
+        this = rec["version"] or rec["sha"][:7]
+        if not stage:
+            if noted:
                 settle(store, rec["repo"])
-                rec["state"] = "rolled-back"
-                rec["reason"] = "%s; %s was put back and is healthy." % (str(e).rstrip("."), old)
-                rec["deploy"]["outcome"] = "rolled-back"
-                rec["deploy"]["restored"] = {"sha": back_to["sha"], "version": back_to.get("version")}
-                advance(store, rec)
-                deploy_line(store, rec, "rolled-back", rec["reason"], stage, now)
-                alert.raise_("zeus-deploy", "warn", "%s %s failed and %s was put back: %s" % (name, this, old, e), now)
-                say("rolled back: %s %s runs again" % (rec["repo"], old))
-                runlog.close()
-                return 1
-            if back is None:
-                message = "%s %s failed and there is no earlier approved commit to put back" % (name, this)
-            else:
-                message = "%s %s failed and %s could not be restored" % (name, this, old)
-            rec["state"], rec["reason"] = "failed", "%s; %s." % (str(e).rstrip("."), message[len(name) + 1:])
+            rec["state"], rec["reason"] = "failed", str(e)
             rec["deploy"]["outcome"] = "failed"
             advance(store, rec)
-            deploy_line(store, rec, "failed", rec["reason"], stage, now)
-            alert.raise_("zeus-deploy", "alert", message, now)
-            say("failed: %s. Nothing more is tried; look at this log and the Throne." % message)
+            say("failed before the install began, so nothing was changed; holding: %s" % e)
+            deploy_line(store, rec, "failed", str(e), stage, now)
+            alert.raise_("zeus-deploy", "warn", "%s %s failed before the install; nothing was changed: %s"
+                         % (name, this, e), now)
             runlog.close()
             return 1
+        say("failed after the install had begun: %s" % e)
+        back = restore(store, repo, rec, live, back_to, cfg, runlog, say)
         now = queue.now_local()
-        if rollback:
-            record_rolled_back(store, rec, rec, now, (rec.get("approval") or {}).get("by"))
+        old = back_to and (back_to.get("version") or back_to["sha"][:7])
+        if back is True:
+            if back_to is not live:          # an install of the live commit once more: the one before it runs now
+                record_rolled_back(store, rec, back_to, now, back_to.get("approval"))
+            settle(store, rec["repo"])
+            rec["state"] = "rolled-back"
+            rec["reason"] = "%s; %s was put back and is healthy." % (str(e).rstrip("."), old)
+            rec["deploy"]["outcome"] = "rolled-back"
+            rec["deploy"]["restored"] = {"sha": back_to["sha"], "version": back_to.get("version")}
+            advance(store, rec)
+            deploy_line(store, rec, "rolled-back", rec["reason"], stage, now)
+            alert.raise_("zeus-deploy", "warn", "%s %s failed and %s was put back: %s" % (name, this, old, e), now)
+            say("rolled back: %s %s runs again" % (rec["repo"], old))
+            runlog.close()
+            return 1
+        if back is None:
+            message = "%s %s failed and there is no earlier approved commit to put back" % (name, this)
         else:
-            record_deployed(store, rec, now)
-        settle(store, rec["repo"])
-        rec["state"] = "deployed"
-        rec.pop("reason", None)
-        rec["deploy"].update(finished=queue.stamp(now), outcome="deployed", install_stage=stage)
+            message = "%s %s failed and %s could not be restored" % (name, this, old)
+        rec["state"], rec["reason"] = "failed", "%s; %s." % (str(e).rstrip("."), message[len(name) + 1:])
+        rec["deploy"]["outcome"] = "failed"
         advance(store, rec)
-        deploy_line(store, rec, "deployed", None, stage, now)
-        alert.clear()
-        say("%s %s %s (%s)" % ("rolled back to" if rollback else "deployed", rec["repo"], rec["version"] or "",
-                               rec["sha"][:7]))
+        deploy_line(store, rec, "failed", rec["reason"], stage, now)
+        alert.raise_("zeus-deploy", "alert", message, now)
+        say("failed: %s. Nothing more is tried; look at this log and the Throne." % message)
         runlog.close()
-        return 0
+        return 1
+    now = queue.now_local()
+    if rollback:
+        record_rolled_back(store, rec, rec, now, (rec.get("approval") or {}).get("by"))
+    else:
+        record_deployed(store, rec, now)
+    settle(store, rec["repo"])
+    rec["state"] = "deployed"
+    rec.pop("reason", None)
+    rec["deploy"].update(finished=queue.stamp(now), outcome="deployed", install_stage=stage)
+    advance(store, rec)
+    deploy_line(store, rec, "deployed", None, stage, now)
+    alert.clear()
+    say("%s %s %s (%s)" % ("rolled back to" if rollback else "deployed", rec["repo"], rec["version"] or "",
+                           rec["sha"][:7]))
+    runlog.close()
+    return 0
 
 
 def attempt(path, rec, ver, shape, value, cfg, runlog, say):
