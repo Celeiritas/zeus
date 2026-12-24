@@ -109,7 +109,8 @@ class ThronePluginTest(unittest.TestCase):
                 ("approved", None, True), ("approved", {"started": True, "at": ago(seconds=5)}, True),
                 ("approved", {"started": False, "error": "no systemd", "at": ago(seconds=5)}, False),
                 ("approved", {"started": True, "at": ago(hours=1)}, False), ("deploying", {"run_started": ago(seconds=5)}, True),
-                ("deploying", {"run_started": ago(hours=1)}, False), ("deploying", {}, False), ("deploying", {"run_started": 7}, False))):
+                ("deploying", {"run_started": ago(hours=1)}, False), ("deploying", {}, False), ("deploying", {"run_started": 7}, False),
+                ("deploying", {"run_started": stamp(self.now + timedelta(hours=1))}, False))):       # the clock was set back
             path = self.rec("20261021-090000-argus-ui-aaaaaaa", state=state, deploy=run, version="4.9.%d" % i,
                             approval={"at": ago(seconds=9)} if run is None else None)
             before = path.read_bytes()
@@ -183,6 +184,22 @@ class ThronePluginTest(unittest.TestCase):
         self.rec("20261021-090001-hermes-aaaaaab", repo="you/hermes")
         self.assertEqual(self.p.get("status", {}, Ctx())[1]["action"], "Review 2 deploys")
         self.assertLessEqual(len(self.p.home_status()["action"]), 32)
+
+    def test_a_held_request_needs_the_owner_too(self):
+        self.rec("20261021-090000-argus-ui-aaaaaaa", state="held")
+        self.assertEqual(self.p.get("status", {}, Ctx())[1], {"line": "1 deploy waiting", "needs": True,
+                                                              "action": "Review argus-ui 4.9.0", "count": 1})
+        s = self.p.get("summary", {}, Ctx())[1]
+        self.assertEqual((s["deploys"], s["needs_you"]), (1, 1))
+
+    def test_an_entry_zeus_would_not_use_is_not_offered(self):
+        """The same check as Store.deployed(): Roll back must not name a version Zeus would not put back."""
+        good = {"sha": SHA, "version": "4.9.0"}
+        for bad in ({"version": "4.8.0"}, {"sha": "abc", "version": "4.8.0"}, {"sha": PREV, "version": 4.8}, {"sha": 5}, "x", None):
+            for deployed, previous in ((good, bad), (bad, good)):
+                (self.data / "state" / "you--argus-ui.json").write_text(json.dumps({"deployed": deployed, "previous": previous}), encoding="utf-8")
+                row, st = self.p.snapshot(self.now)["deployed"][0], queue.Store(self.data).deployed("you/argus-ui")
+                self.assertEqual((row["deployed"], row["previous"]), (st["deployed"], st["previous"]), bad)
 
     def test_log_endpoint(self):
         self.assertEqual(self.p.get("log", {"id": ["../../etc/passwd"]}, Ctx())[0], 400)

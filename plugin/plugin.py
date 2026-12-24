@@ -117,7 +117,7 @@ def run_ended(rec, now, held):
         return "approved, but the deploy did not start: %s" % run.get("error")
     approval = rec.get("approval") if isinstance(rec.get("approval"), dict) else {}
     began = _when(run.get("run_started") or run.get("at") or approval.get("at"))
-    if held or (began and now - began < timedelta(seconds=START_S)):
+    if held or (began and abs(now - began) < timedelta(seconds=START_S)):
         return None
     return "the deploy was cut off before it ended" if rec["state"] == "deploying" else "approved, but the deploy never ran"
 
@@ -254,6 +254,13 @@ def drift(running, deployed):
     return "same" if a == b else "newer" if a > b else "older"
 
 
+def _entry(e):
+    """An entry of a state file, or None when Zeus would not use it either (zeus/queue.py _entry(), the same check)."""
+    good = isinstance(e, dict) and isinstance(e.get("sha"), str) and SHA.match(e["sha"]) \
+        and (e.get("version") is None or isinstance(e["version"], str))
+    return e if good else None
+
+
 def deployed_now():
     """Per repository: Zeus's own record (state/<owner>--<name>.json `deployed`), what a rollback would put back
     (`previous`), and (0.7.0) what really answers now (`running`) with how the two compare (`drift`)."""
@@ -262,8 +269,7 @@ def deployed_now():
     repos = repos if isinstance(repos, dict) else {}
     for key in repo_keys():
         st = _read(data() / "state" / (key.replace("/", "--") + ".json")) or {}
-        live = st.get("deployed") if isinstance(st.get("deployed"), dict) else None
-        prev = st.get("previous") if isinstance(st.get("previous"), dict) else None
+        live, prev = _entry(st.get("deployed")), _entry(st.get("previous"))
         health = repos.get(key, {}).get("health") if isinstance(repos.get(key), dict) else None
         url = health.get("http") if isinstance(health, dict) else None
         v = running_version(url) if isinstance(url, str) and HEALTH_URL.fullmatch(url) else None
@@ -389,7 +395,7 @@ def home_status():
     count too: a question waiting for an answer needs the owner as much as a deploy waiting for a yes. An old request
     (stale: older than what runs) needs nobody and is not counted."""
     s = snapshot()
-    w = [r for r in s["waiting"] if r.get("state") == "pending" and not r.get("stale")]
+    w = [r for r in s["waiting"] if not r.get("stale")]       # held ones too: only the owner can go on with those
     q = len(s["asks"])
     if q and w:
         action = "Answer %d, review %d" % (q, len(w))
@@ -406,7 +412,7 @@ def home_status():
 def summary():
     """GET api/throne/summary: the counts Elaia's Home (or any page) can show without reading the whole Throne."""
     s = snapshot()
-    deploys = len([r for r in s["waiting"] if r.get("state") == "pending" and not r.get("stale")])
+    deploys = len([r for r in s["waiting"] if not r.get("stale")])
     return {"asks": len(s["asks"]), "deploys": deploys, "needs_you": len(s["asks"]) + deploys, "line": s["line"],
             "stale": len([r for r in s["waiting"] if r.get("stale")])}
 
