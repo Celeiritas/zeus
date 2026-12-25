@@ -144,6 +144,11 @@ export function tries(storage) {
     /** The newest try, when it is younger than maxS seconds. */
     latest: (now, maxS) => { const t = all()[0]; return t && Number.isFinite(t.t) && Math.abs(now - t.t) < maxS ? t : null; },
     actionOf: (run) => (all().find((t) => t.run === run) || {}).action || null,
+    /** Which key signed it: known only after the fingerprint. A help for the words of a registration, so it may fail. */
+    signed(run, ref) {
+      try { storage.setItem(NAME, JSON.stringify(all().map((t) => (t.run === run ? { ...t, ref } : t)))); } catch { /* only a help */ }
+    },
+    keyOf: (run) => (all().find((t) => t.run === run) || {}).ref || null,
     nonceOf: (run) => (all().find((t) => t.run === run) || {}).nonce || null,
   };
 }
@@ -162,6 +167,19 @@ export function keyList(storage) {
   };
 }
 
+/** The line of the last change that could not be put back and that nothing has set right since, or null. `lines`: the run log
+ * as the gate gives it, oldest first; `undoOf(action)`: the other half of its pair, or null. Checks, refusals and runs of
+ * other actions say nothing about it; a run of the pair that ended well, or that was put back, does. */
+export function notPutBack(lines, undoOf) {
+  const failed = (x) => x.reach === "undo-failed" || x.undo === "failed", over = new Set();
+  for (const x of [...lines].reverse()) {
+    if (over.has(x.action)) continue;
+    if (failed(x)) return x;
+    if (x.outcome === "done" || x.outcome === "undone" || x.reach === "undone") over.add(x.action).add(undoOf(x.action));
+  }
+  return null;
+}
+
 /** The five words of a registration that may still wait at the PC, for an hour: the page can be reloaded meanwhile. */
 export function shownWords(storage) {
   const NAME = "zeus-root/words";
@@ -173,8 +191,10 @@ export function shownWords(storage) {
           && Math.abs(now - x.t) < 3600 ? x.words : null;
       } catch { return null; }
     },
-    keep(words, now) { try { storage.setItem(NAME, JSON.stringify({ words, t: now })); } catch { /* they stay on screen */ } },
-    drop() { try { storage.removeItem(NAME); } catch { /* an hour ends it */ } },
+    /** refs: the keys they were made from. */
+    keep(words, refs, now) { try { storage.setItem(NAME, JSON.stringify({ words, refs, t: now })); } catch { /* they stay on screen */ } },
+    /** A signature of the key `ref` was accepted: when it is one of theirs, the PC took them. An older key proves nothing. */
+    proven(ref) { try { if (JSON.parse(storage.getItem(NAME)).refs.includes(ref)) storage.removeItem(NAME); } catch { /* an hour ends it */ } },
   };
 }
 

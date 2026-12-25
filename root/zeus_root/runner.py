@@ -37,6 +37,7 @@ Every refusal is one run-log line with its reason and class (contract §8e) and,
 writes no result, is not answered again in this start, and leaves the entry in work/: the next start quarantines it
 as a leftover and spends its nonce then. Which refusals write an attention line is contract §8f (`_attend`).
 """
+import contextlib
 import hashlib
 import hmac
 import os
@@ -625,6 +626,8 @@ def _run(s, rec, run, entry, v):
         if armed:
             reach.disarm(ctx, run)
         logs.write_result(ctx, run, state="stopped", sentence=sentence("no-log", entry.title))
+        with contextlib.suppress(OSError):              # the disk may have no room for this line either
+            logs.append_run(ctx, dict(line, outcome="stopped", reason="no-log", undo_ran=False))
         raise
     line.update({"exit": out.exit, "secs": out.secs, "staged": out.staged, "timed_out": out.timed_out,
                  "undo_ran": False})

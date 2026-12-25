@@ -124,6 +124,7 @@ async function approve(action, params) {
   const r = c.response, body = { nonce: answer.nonce, credentialId: core.b64u(c.rawId), clientDataJSON: core.b64u(r.clientDataJSON),
     authenticatorData: core.b64u(r.authenticatorData), signature: core.b64u(r.signature),
     userHandle: r.userHandle && r.userHandle.byteLength ? core.b64u(r.userHandle) : null };
+  tries.signed(run, await core.keyRef(body.credentialId));
   handed++;
   let maybe = false;       // it may have arrived although no good answer came back; Chrome resends by itself, so also at the first "busy"
   try {
@@ -173,7 +174,8 @@ async function open() {
     try { waiting = await call("result", {}); } catch (e) { if (e instanceof Silent) throw e; refused = e; }
     if (view !== from) return;                             // another screen came first: this answer is late
     if (waiting && waiting.run && tries.nonceOf(waiting.run)) return follow(waiting.run, waiting);
-    const mine = tries.latest(now(), 900);                 // handed over a moment ago, and root is still at it
+    let mine = tries.latest(now(), 900);
+    if (mine && passed.has(mine.run)) mine = null;         // handed over a moment ago, and root is still at it
     if (mine) {
       let res = null;
       try { res = await stateOf(mine.run); } catch (e) { if (e instanceof Silent) throw e; }     // it never got that far
@@ -203,6 +205,7 @@ const REASONS = { paused: "root changes are paused", "rate-limit": "too often", 
   expired: "too late", "used-nonce": "sent twice", "list-changed": "the list had changed", signature: "a wrong signature",
   "revoked-key": "the key was ended", "unknown-key": "an unknown key", "wrong-device": "another device",
   "older-than-last": "a newer one came first", "script-changed": "its script had changed", "root-files": "root's files are not in order" };
+const passed = new Set();                                 // tries without a result that the owner walked away from
 let left = null;                                          // a waiting run of another browser that the owner walked away from
 
 /** The list. A run that waits for this phone's check-in comes before it, also when it starts to wait only later. */
@@ -218,8 +221,8 @@ async function home() {
   const of = (kind) => [...list.actions.values()].filter((a) => a.kind === kind);
   const item = (a) => h("li", {}, button(a.title, () => ask(a), "", a.icon));
   const history = Array.isArray(lines) ? lines.filter((x, _, all) => !(ofUndo(x) && all.some((y) => PUT_BACK[y.reach] && y.run === "r" + x.run.slice(1)))) : [];
-  const last = history.filter((x) => x.outcome !== "refused").at(-1), bad = last && last.reach === "undo-failed";
-  const me = show("Zeus", bad && h("p", { class: "state small bad" }, icon("cross"), h("span", { class: "word" }, (last.title || "The last change") + ": could not be put back. Look at it at the PC.")),
+  const undoOf = (id) => (list.actions.get(id) || {}).undo || null, bad = core.notPutBack(history, undoOf);
+  const me = show("Zeus", bad && h("p", { class: "state small bad" }, icon("cross"), h("span", { class: "word" }, (bad.title || "A change") + ": could not be put back. Look at it at the PC.")),
     h("p", { class: "quiet" }, (bad || quiet || left ? "" : "Nothing is waiting for you. ") + "Choose something below; you confirm it with your fingerprint."),
     h("h2", {}, "Change something"), h("ul", {}, [...of("change"), ...of("put-back")].map(item)),
     h("h2", {}, "Check"), h("ul", {}, of("check").map(item), h("li", {}, button("Check the keys of this phone", checkKeys, "", "key"))),
@@ -247,7 +250,7 @@ const ofUndo = (x) => typeof x.run === "string" && x.run[0] === "u";
 
 function runLine(x) {
   const [kind, ic, word] = ofUndo(x) ? (x.outcome === "undone" ? ["wait", "back", "A put-back ran"] : ["bad", "cross", "A put-back failed"])
-    : PUT_BACK[x.reach] || OUTCOMES[x.outcome] || ["wait", "warn", String(x.outcome || "Unreadable line")];
+    : x.undo === "failed" ? PUT_BACK["undo-failed"] : PUT_BACK[x.reach] || OUTCOMES[x.outcome] || ["wait", "warn", String(x.outcome || "Unreadable line")];
   const why = x.outcome === "refused" && x.reason ? ": " + (REASONS[x.reason] || x.reason) : "";
   return h("li", { class: "run " + kind }, icon(ic), h("span", {}, h("span", { class: "word" }, word), why),
     h("span", { class: "quiet" }, [x.title || (x.outcome === "key-checked" ? "A check of one key" : x.action), x.t && day(x.t), x.label].filter(Boolean).join(" · ")));
@@ -327,6 +330,7 @@ async function follow(run, first) {
     text.textContent = sentence;
     say(word + " " + sentence);
   };
+  const walk = () => { passed.add(run); open(); };         // open() still finds it when it waits for the check-in
   const leave = (go) => { if (!main.querySelector("button")) main.append(homeButton(go)); };
   const awake = async () => {                              // the phone drops it whenever the page is hidden
     if (document.visibilityState !== "visible" || (lock && !lock.released)) return;
@@ -339,6 +343,7 @@ async function follow(run, first) {
     if (quiet) {
       if (performance.now() - heard < SILENT_MS) return;
       const why = quiet instanceof Refused ? quiet.message + " " : "";
+      if (performance.now() - began > 40000) leave(walk);
       set(why ? "No answer yet" : "The server does not answer", why + "This page keeps trying." + (state === "waiting" || (a && a.can_cut_you_off)
         ? " If the change cut your phone off, it is put back by itself " + back + "." : " What was started goes on without it."));
       return;
@@ -346,11 +351,11 @@ async function follow(run, first) {
     if (res) steps.replaceChildren(...(res.steps || []).map(([n, of, s]) => h("li", { class: "quiet" }, n + " of " + of + ": " + s)));
     if (state === "waiting") {
       set("Your phone still has to check in", nonce ? "One moment: this page does it by itself."
-        : "This change will be undone " + back + ". To keep it, open Zeus in the browser you started it from.");
+        : "This change will be undone " + back + (res.deadline ? " or a little later" : "") + ". To keep it, open Zeus in the browser you started it from.");
       if (!nonce) leave(() => { left = run; home(); });
     } else if (performance.now() - began > 40000) {        // also when it is said to run: root may have died in the middle
       set("No result from the server yet", "It may still run. Wait a minute, then look at the last runs before you try again.");
-      leave();
+      leave(walk);
     } else set("Working…", state === "running" ? "The server is doing it now." : "Sent to the server.");
   };
   try {
@@ -382,7 +387,7 @@ function nextStep(res, a) {
 }
 
 function finished(res, a) {
-  if (res.state === "done") five.drop();                   // the phone is registered, that is proven now
+  if (res.state === "done") five.proven(tries.keyOf(res.run));
   const [kind, ic, word] = ENDS[res.state], undo = a && a.undo && list.actions.get(a.undo);
   show(stateHead(kind, ic, word), a && !(res.sentence || "").includes(a.title) && h("p", {}, a.title), res.sentence && h("p", {}, res.sentence), nextStep(res, a) && h("p", {}, nextStep(res, a)),
     res.state === "done" && a && a.can_cut_you_off && h("p", { class: "quiet" }, "The server still answers this phone."),
@@ -409,7 +414,7 @@ function checkKeys() {
           try { res = await stateOf(run); } catch (e) { if (!(e instanceof Silent)) throw e; }
         }
         const works = res.state === "done";
-        if (works) five.drop();
+        if (works) five.proven(tries.keyOf(run));
         status.className = "state small " + (works ? "ok" : "bad");
         status.replaceChildren(icon(works ? "check" : "cross"), h("span", { class: "word" }, works ? "Works" : res.sentence || "Root has not answered."));
       } catch (e) { status.textContent = e instanceof Silent ? "The server does not answer." : e.message; }
@@ -476,7 +481,7 @@ function setup(w) {
       const words = await loadWords();
       myKeys.set(await Promise.all(made.map(async (k) => ({ ref: await core.keyRef(k.credentialId), action: k.action }))));
       const check = await core.checkWords(w.sitting, made.map((k, i) => ({ ...k, userId: wanted[i].userId })), words);
-      five.keep(check, now());
+      five.keep(check, myKeys.all().map((k) => k.ref), now());
       return compare(check, () => { again("Type the code again. The keys are made already."); });
     } catch (e) {
       if (dead) return;

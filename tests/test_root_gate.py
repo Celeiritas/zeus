@@ -845,6 +845,12 @@ class HistoryTest(GateCase):
         lines = self.ok(self.gate.call("history"))["lines"]
         self.assertEqual([x["outcome"] for x in lines], ["undone"] + ["refused"] * 10)
 
+    def test_an_undo_that_failed_is_told(self):
+        for ok in (True, False, None):
+            logs.append_run(self.ctx, dict({"run": "r" + "1" * 20, "action": "close-media-lan", "outcome": "failed"},
+                                           **({} if ok is None else {"undo_ran": True, "undo_ok": ok})))
+        self.assertEqual([x["undo"] for x in self.ok(self.gate.call("history"))["lines"]], [None, "failed", None])
+
     def test_ten_lines_without_ids(self):
         for i in range(12):
             self.ctx.now.t += 200
@@ -853,7 +859,7 @@ class HistoryTest(GateCase):
                                        "assertion": {"signature": "SECRET"}, "seen": {"login": "owner@example.com"}})
         lines = self.ok(self.gate.call("history"))["lines"]
         self.assertEqual([x["run"] for x in lines], ["r%020x" % i for i in range(2, 12)])
-        self.assertEqual(set(lines[0]), {"t", "run", "action", "title", "outcome", "reason", "reach", "label"})
+        self.assertEqual(set(lines[0]), {"t", "run", "action", "title", "outcome", "reason", "reach", "undo", "label"})
         self.assertEqual((lines[0]["label"], lines[0]["outcome"]), ("phone", "done"))
         self.assertEqual(lines[0]["title"], config.load_actions(self.ctx)[0]["self-test"].title)
         self.assertNotIn("SECRET", json.dumps(lines))

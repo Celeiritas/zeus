@@ -1115,6 +1115,21 @@ class TroubleTest(ReachCase):
                 self.assertEqual(self.script_log("u" + run[1:]).count("open u"), 1)
                 self.assertEqual(len(self.lines(run) + self.lines("u" + run[1:])), 2)
 
+    def test_an_undo_that_fails_on_a_full_disk_is_tried_again(self):
+        """The full disk may be why it failed, and the phone may be cut off: not given up while nothing could be noted."""
+        _, run = self.closed()
+        self.at(600)
+        full = OSError(28, "No space left on device")
+        self.scripts(close_media_lan=CLOSE_SCRIPT, open_media_lan="#!/bin/sh\necho open $ZEUS_ROOT_RUN\nexit 3\n")
+        with mock.patch.object(logs, "_append", side_effect=full), mock.patch.object(reach, "_save", side_effect=full):
+            for _ in range(2):
+                with self.assertRaises(OSError):
+                    reach.tick(self.ctx, run)
+        self.assertEqual(logs.read_result(self.ctx, run)["state"], "failed")
+        self.scripts(close_media_lan=CLOSE_SCRIPT, open_media_lan=OPEN_SCRIPT)
+        self.tick(run)
+        self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+
     def test_a_run_whose_log_cannot_be_opened_never_started(self):
         """So there is nothing to put back, and the page is told so."""
         rec = self.close.record()
@@ -1127,6 +1142,7 @@ class TroubleTest(ReachCase):
         res = logs.read_result(self.ctx, run)
         self.assertEqual((res["state"], res["undo_ran"]), ("stopped", None))
         self.assertIn("Nothing ran", res["sentence"])
+        self.assertEqual([(x["outcome"], x["reason"]) for x in self.lines(run)], [("stopped", "no-log")])
         self.start()
         self.assertEqual(self.ran(), [run])                       # the folder in the place of its log; no undo either
 

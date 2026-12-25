@@ -383,7 +383,7 @@ test("no sign from the phone: put back", async () => {
   await page.waitForTimeout(300);
   await open();
   await shows("still has to check in");
-  assert.match(await page.locator("main").innerText(), /will be undone at \d.*the browser you started it from/s);
+  assert.match(await page.locator("main").innerText(), /will be undone at \d.*or a little later.*the browser you started it from/s);
   await screen("waiting");
   await root("forward", { seconds: 601 });
   await shows("Put back");
@@ -678,7 +678,7 @@ test("a waiting run comes before a registration, and before the list", async () 
 
 test("a run under way comes before saved words and before a registration", async () => {
   await script("echo ZEUS_STAGE=change; sleep 3");
-  const keep = () => page.evaluate(() => localStorage.setItem("zeus-root/words", JSON.stringify({ words: ["kit", "pepper", "cream", "admit", "render"], t: Date.now() / 1000 })));
+  const keep = () => page.evaluate(() => localStorage.setItem("zeus-root/words", JSON.stringify({ words: ["kit", "pepper", "cream", "admit", "render"], refs: JSON.parse(localStorage.getItem("zeus-root/keys")).map((k) => k.ref), t: Date.now() / 1000 })));
   for (const window_ of [false, true]) {
     await confirm("#close-media-lan");
     await says(/The server is doing it now/);
@@ -708,6 +708,16 @@ test("a run that never gets an end does not hold the page", async () => {
   assert.equal(await page.getByRole("button").count(), 0);
   await page.evaluate(() => { const real = performance.now.bind(performance); performance.now = () => real() + 41000; });
   await shows("No result from the server yet");
+  const window_ = { sitting: "A".repeat(43), rpId: "h.example", algs: [-7], actions: [{ action: "self-test", userId: "A".repeat(43) }] };
+  const stuck = tamper;
+  tamper = (name, data) => (name === "enrol" ? { status: 200, body: window_ } : stuck(name, data));
+  await press("Back to the list");
+  await shows("Set up this phone");                        // an open registration is not hidden behind it
+  tamper = stuck;
+  await open();
+  await shows("Working");
+  await page.evaluate(() => { const real = performance.now.bind(performance); performance.now = () => real() + 41000; });
+  await shows("No result from the server yet");
   await press("Back to the list");
   await shows("Zeus");
 });
@@ -729,6 +739,12 @@ test("a put-back that failed is not called done", async () => {
   assert.ok(!(await text()).includes("A put-back"), "one row for one change");
   assert.match(await text(), /could not be put back. Look at it at the PC/);
   assert.ok(!(await text()).includes("Nothing is waiting"));
+  await press("Check the keys");                           // a check of a key sets nothing right
+  await page.getByRole("button", { name: BT }).click();
+  await page.getByText("Works", { exact: true }).waitFor({ timeout: 8000 });
+  await press("Back to the list");
+  await shows("Zeus");
+  assert.match(await text(), /could not be put back. Look at it at the PC/);
   await screen("home-put-back-failed");
   await script("echo ZEUS_STAGE=change", "open-media-lan");
 });

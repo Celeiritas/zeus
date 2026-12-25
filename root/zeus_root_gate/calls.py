@@ -247,7 +247,8 @@ class Calls:
             key = x.get("key") if isinstance(x.get("key"), dict) else {}
             row = {k: x.get(k) for k in ("t", "run", "action", "outcome", "reason", "reach")}
             row = {k: v if isinstance(v, str) else None for k, v in dict(row, label=key.get("label")).items()}
-            out.append(dict(row, title=titles.get(row["action"])))
+            # a failed change whose own undo failed too: the setting is not what it was
+            out.append(dict(row, title=titles.get(row["action"]), undo="failed" if x.get("undo_ok") is False else None))
         return {"lines": out[::-1]}
 
     # --- enrol ------------------------------------------------------------------------------------------------------

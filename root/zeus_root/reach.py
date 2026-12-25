@@ -361,8 +361,9 @@ def put_back(ctx, path, doc, loaded, reason):
     never says undone while the result says failed), and the undo's own line with the reason. Result `undone` (or
     `failed` when the undo failed). One attention line: `put-back`, or `undo-failed` when it failed. What the undo did
     is noted in the reach file before any line is written, so a start that dies or cannot write (a full disk) finishes
-    the writing later and does not run the undo again. When even that note fails, the result in /run still knows it, so the
-    undo runs once more only after a restart."""
+    the writing later and does not run the undo again. When even that note fails, the result in /run still knows an undo
+    that worked, and it is not run again before a restart. One that failed there is tried again at every tick: a full disk
+    may be why it failed, and the phone may be cut off."""
     from . import runner
     run = doc["run"]
     urun = runner.undo_run_id(run)
@@ -371,8 +372,8 @@ def put_back(ctx, path, doc, loaded, reason):
     if doc["undone"] is None:
         with contextlib.suppress(state.Broken, OSError):
             res = logs.read_result(ctx, run)
-            if res is not None and res["undo_ran"]:
-                doc = dict(doc, undone={"ran": True, "ok": bool(res["undo_ok"]), "reason": reason, "out": None})
+            if res is not None and res["undo_ok"]:
+                doc = dict(doc, undone={"ran": True, "ok": True, "reason": reason, "out": None})
     written = doc["undone"] is not None
     if not written:
         out, ran = None, False

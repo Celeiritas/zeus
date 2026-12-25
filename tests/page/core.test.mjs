@@ -11,7 +11,7 @@ const WORDS = readFileSync(at("root/zeus_root/words.txt"), "utf8").trim().split(
 
 function storage(start = {}) {
   const m = new Map(Object.entries(start));
-  return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => void m.set(k, v), m };
+  return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => void m.set(k, v), removeItem: (k) => void m.delete(k), m };
 }
 const NOW = 1794000000, ID = "AQIDBA";
 const mine = { action: "restart-bluetooth", params: {}, listSha: "a".repeat(64), origin: "https://h.example:4443", host: "h.example" };
@@ -134,11 +134,31 @@ test("the button's second", () => {
 test("the five words stay for an hour, and rubbish is none", () => {
   const s = storage(), w = core.shownWords(s), five = ["kit", "pepper", "cream", "admit", "render"];
   assert.equal(w.get(NOW), null);
-  w.keep(five, NOW);
+  w.keep(five, ["a1"], NOW);
   assert.deepEqual(w.get(NOW + 3599), five);
   assert.equal(w.get(NOW + 3601), null);
+  w.proven("b2");                                          // an older key of the same phone
+  w.proven(undefined);
+  assert.deepEqual(w.get(NOW), five);
+  w.proven("a1");
+  assert.equal(w.get(NOW), null);
   for (const bad of ["{", "null", "[]", JSON.stringify({ words: five.slice(1), t: NOW }), JSON.stringify({ words: [...five.slice(1), "<b>"], t: NOW }), JSON.stringify({ words: five })]) {
     s.setItem("zeus-root/words", bad);
     assert.equal(w.get(NOW), null, bad);
   }
+});
+
+test("a change that could not be put back stays said until its pair is set right", () => {
+  const undoOf = (id) => ({ close: "open", open: "close" })[id] || null;
+  const bad = { action: "close", outcome: "done", reach: "undo-failed" }, find = (...lines) => core.notPutBack(lines, undoOf);
+  assert.equal(find(bad), bad);
+  assert.equal(find(bad, { action: "check-key", outcome: "key-checked" }, { action: "bt", outcome: "done" }, { action: "close", outcome: "refused" },
+    { action: "open", outcome: "stopped" }, { action: "open", outcome: "failed" }), bad);
+  for (const good of [{ action: "open", outcome: "done", reach: "kept" }, { action: "close", outcome: "done", reach: "kept" }, { action: "close", outcome: "failed", reach: "undone" }]) {
+    assert.equal(find(bad, good), null);
+    assert.equal(find(good, bad), bad);
+  }
+  const both = { action: "close", outcome: "failed", undo: "failed" };
+  assert.equal(find(both), both);
+  assert.equal(find(), null);
 });
