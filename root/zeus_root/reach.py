@@ -138,12 +138,36 @@ def _adopt(ctx, doc):
     boot = ctx.boot()
     if boot is None or doc["boot_id"] == boot[0]:
         return doc
+    before = doc["deadline"]
     now = ctx.now()
     deadline = min(doc["deadline"], now + REACH_S)
     doc = dict(doc, deadline=deadline, remind_at=min(doc["remind_at"], deadline - REMIND_S), boot_id=boot[0],
                boot_deadline=boot[1] + deadline - now)
-    _save(ctx, doc)
+    try:
+        _save(ctx, doc)
+    except OSError:                   # a full disk never holds a put-back up. A wait that nothing can measure is over
+        if deadline < before:
+            doc = dict(doc, boot_deadline=boot[1])
     return doc
+
+
+class _Each:
+    """Do every one of several things although some cannot write (a full disk): the first OSError is raised at the end, so
+    the unit still fails and Elaia's watch shows it."""
+
+    def __init__(self):
+        self.error = None
+
+    def __call__(self, fn, *args):
+        try:
+            return fn(*args)
+        except OSError as e:
+            self.error = self.error or e
+            return None
+
+    def end(self):
+        if self.error is not None:
+            raise self.error
 
 
 def _passed(ctx, doc):
@@ -414,9 +438,12 @@ def due(ctx, loaded):
     """Every waiting check whose deadline passed (a lost timer), as a tick would; the runner calls it under its lock
     before it takes the inbox. Returns how many put-backs ran. A reach file that does not read back raises
     state.Broken: the start fails (Elaia's watch shows it) and every other wait's own timer still ticks."""
-    _sweep(ctx, loaded)
-    return sum(1 for path, doc in waiting(ctx)
-               if _handle(ctx, path, _adopt(ctx, doc) if doc["final"] is None else doc, loaded, False))
+    each = _Each()
+    each(_sweep, ctx, loaded)
+    n = sum(1 for path, doc in waiting(ctx)
+            if each(_handle, ctx, path, _adopt(ctx, doc) if doc["final"] is None else doc, loaded, False))
+    each.end()
+    return n
 
 
 @contextlib.contextmanager
@@ -445,26 +472,29 @@ def tick(ctx, run):
     with _locked_or_none(ctx) as held:
         if not held:
             return 0
-        early = runner.load_or_problem(ctx, False)[0]
-        _sweep(ctx, early)
+        early, each = runner.load_or_problem(ctx, False)[0], _Each()
+        each(_sweep, ctx, early)
         if early is not None:             # a newer change that was cut off comes off before an older one
             for p, d in sorted(_readable(ctx), key=lambda pd: -pd[1]["n"]):
                 if d["armed"] and d["final"] is None and d["run"] != run:
-                    _handle(ctx, p, _adopt(ctx, d), early, False)
+                    each(_handle, ctx, p, _adopt(ctx, d), early, False)
         doc = _load(path)
         if doc is None:
             _timer(ctx, "stop", run)
+            each.end()
             return 0
         if doc["final"] is None:
             doc = _adopt(ctx, doc)
         if doc["final"] is None and not doc["armed"] and not _passed(ctx, doc):
+            each.end()
             return 0
         loaded, problem = runner.load_or_problem(ctx, False)
         if doc["final"] is None and problem is not None:
             logs.attention(ctx, "file-rules", "Root's own files break the ownership or mode rules (%s); a put-back "
                            "waits until they are fixed" % problem, run)
             return 1
-        _handle(ctx, path, doc, loaded, False)
+        each(_handle, ctx, path, doc, loaded, False)
+        each.end()
     return 0
 
 
@@ -491,26 +521,28 @@ def boot(ctx):
     files are broken; raises state.Broken on a reach file that does not read back."""
     from . import runner
     early, _ = runner.load_or_problem(ctx)          # only for the titles of watcher-failed lines
+    each = _Each()                                  # the put-backs come although a line cannot be written
     for run in _names(ctx):
         if not _timer(ctx, "start", run):
-            logs.attention(ctx, "watcher-failed", "The reach check's timer for %s did not start again after a "
+            each(logs.attention, ctx, "watcher-failed", "The reach check's timer for %s did not start again after a "
                            "restart; it is put back at the next start unless your phone checks in"
                            % _title_of(ctx, early, run), run)
     with _locked_or_none(ctx) as held:
         if not held:
             return 1
         loaded, problem = runner.load_or_problem(ctx, False)
-        runner.leftovers(ctx, loaded)
+        each(runner.leftovers, ctx, loaded)
         if problem is not None:
             logs.attention(ctx, "file-rules", "Root's own files break the ownership or mode rules (%s); nothing runs "
                            "until they are fixed" % problem, None)
             return 1
-        _sweep(ctx, loaded)
+        each(_sweep, ctx, loaded)
         for path, doc in waiting(ctx):
             if doc["final"] is None:
                 doc = _adopt(ctx, doc)
             if doc["final"] is not None or doc["armed"] or _passed(ctx, doc):
-                _handle(ctx, path, doc, loaded, True)
+                each(_handle, ctx, path, doc, loaded, True)
             else:                         # results/ is empty after a restart: without this no phone could check in
-                _say_waiting(ctx, doc)
+                each(_say_waiting, ctx, doc)
+        each.end()
     return 0

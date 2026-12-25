@@ -1143,6 +1143,64 @@ class TroubleTest(ReachCase):
         self.assertEqual(self.script_log("u" + run[1:]).count("open u"), 1)
         self.assertFalse(self.reach_file(run).exists())
 
+    def test_a_failed_change_whose_log_cannot_be_trusted_is_undone(self):
+        """Nobody knows then whether it said ZEUS_STAGE=change: an undo too many changes nothing, one too few stays."""
+        real_open, real_write = open, os.write
+
+        def bad_open(path, *args, **kwargs):
+            if "/run-r" in str(path) and str(path).endswith(".log"):
+                raise OSError(5, "Input/output error")
+            return real_open(path, *args, **kwargs)
+
+        def bad_write(fd, data):
+            if data == b"\n":
+                raise OSError(28, "No space left on device")
+            return real_write(fd, data)
+        for how, stage in (("not read", "echo ZEUS_STAGE=change\n"), ("not written", "")):
+            with self.subTest(how):
+                self.setUp()
+                self.scripts(close_media_lan="#!/bin/sh\n%sexit 1\n" % stage, open_media_lan=OPEN_SCRIPT)
+                self.close = Phone(self.ctx, action="close-media-lan")
+                with mock.patch("builtins.open", bad_open) if stage else mock.patch.object(runner.os, "write", bad_write):
+                    _, run = self.closed()
+                res = logs.read_result(self.ctx, run)
+                self.assertEqual((res["state"], res["undo_ran"], res["undo_ok"]), ("failed", True, True))
+
+    def test_a_restart_with_a_full_disk_still_puts_back(self):
+        """The new boot's clock cannot be noted, nor any line: the undo runs all the same, for every run that is due."""
+        full = OSError(28, "No space left on device")
+        for how in ("boot", "tick", "start"):
+            for behind in (False, True):                       # the wall clock came back hours behind: nothing measures the wait
+                with self.subTest(how, behind=behind):
+                    self.setUp()
+                    _, run = self.closed()
+                    self.at(-7200 if behind else 700)
+                    self.ctx.boot = lambda: ("another-boot", 40.0)
+                    with mock.patch.object(reach, "_save", side_effect=full), mock.patch.object(logs, "_append", side_effect=full):
+                        with self.assertRaises(OSError):
+                            if how == "boot":
+                                reach.boot(self.ctx)
+                            elif how == "tick":
+                                reach.tick(self.ctx, run)
+                            else:
+                                runner.start(self.ctx)
+                    self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone")
+
+    def test_one_put_back_that_cannot_be_written_holds_no_other_up(self):
+        docs = []
+        _, run = self.closed()
+        doc = json.loads(self.reach_file(run).read_bytes())
+        for i in range(2):                                     # two waits that are not a pair of each other
+            other = "r" + str(i + 1) * 20
+            docs.append(other)
+            state.write_file(self.reach_file(other), canon.canonical(dict(doc, run=other, n=doc["n"] + i + 1, armed=True,
+                                                                          pending=dict(doc["pending"], run=other))), 0o600)
+        with mock.patch.object(logs, "_append", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                reach.boot(self.ctx)
+        for other in docs:
+            self.assertEqual(logs.read_result(self.ctx, other)["state"], "undone", other)
+
     def test_results_after_a_restart_name_their_action(self):
         for how, word in (("put back", "undone"), ("kept", "done")):
             with self.subTest(how):
