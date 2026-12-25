@@ -64,7 +64,7 @@ class KeysTest(CommandCase):
             return "yes"
         code, text = self.cli("revoke", "phone", answers=[slow_yes, "yes"])
         self.assertEqual(code, 0)
-        self.assertIn("registered meanwhile", text)
+        self.assertIn("changed meanwhile", text)
         self.assertEqual([k.ref for k in config.load_keys(self.ctx).values() if k.revoked is None and k.node_name == "phone"], [])
 
     def test_a_keys_file_that_does_not_read_back(self):
@@ -76,6 +76,41 @@ class KeysTest(CommandCase):
 
 
 class RevokeTest(CommandCase):
+    def test_review_reprompt_keeps_original_device_ids(self):
+        """Two devices share a name. One loses its last live key under that name during confirmation."""
+        self.assertEqual(self.phone.key.node_name, self.pc.key.node_name)
+        self.assertNotEqual(self.phone.key.node_id, self.pc.key.node_id)
+        late = Phone(self.ctx, action="restart-resolved", node_id=self.phone.key.node_id, register=False)
+
+        def changed():
+            known = config.load_keys(self.ctx)
+            known[late.key.ref] = replace(late.key, node_name="renamed")
+            known[self.phone.key.ref] = replace(self.phone.key, revoked="2026-11-06T21:20:00+00:00")
+            config.save_keys(self.ctx, known)
+            return "yes"
+
+        code, text = self.cli("revoke", "phone", answers=[changed, "yes", "yes"])
+        self.assertEqual(code, 0, text)
+        self.assertIsNotNone(self.key(late).revoked, text)
+        self.assertIn(late.key.ref, text)
+        self.assertIsNotNone(self.key(self.pc).revoked)
+
+    def test_review_rebind_during_revoke_asks_about_current_siblings(self):
+        other = Phone(self.ctx, action="restart-resolved", node_id="nOTHER9")
+        self.at_new_address(other.key.node_id, other.key.node_name)
+
+        def moved():
+            # The other terminal performs a real rebind while revoke waits for its answer.
+            with mock.patch.object(self.ctx, "ask", return_value="yes"):
+                commands.rebind(self.ctx, [self.phone.key.ref, NEW_IP], lambda line: None)
+            return "yes"
+
+        code, text = self.cli("revoke", self.phone.key.ref, answers=[moved, "yes", "yes"])
+        self.assertEqual(code, 0, text)
+        self.assertIsNotNone(self.key(other).revoked, text)
+        self.assertIn(other.key.ref, text)
+        self.assertIsNotNone(self.key(self.phone).revoked)
+
     def test_by_ref_and_by_device(self):
         code, text = self.cli("revoke", self.phone.key.ref, answers=["yes"])
         self.assertEqual(code, 0, text)

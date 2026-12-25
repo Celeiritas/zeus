@@ -123,8 +123,29 @@ def _timer(ctx, verb, run):
     return ctx.cmd([SYSTEMCTL, verb, TIMER % run], TIMER_TIMEOUT_S).code == 0
 
 
+def _pair(doc):
+    return {doc["action"], doc["undo"]}
+
+
+def _superseded(docs):
+    """The runs that a newer run of their pair, which ended well, followed: never put back, whether or not that could be
+    written down yet."""
+    return {doc["run"] for _, doc in docs if doc["final"] is None and any(
+        d["n"] > doc["n"] and not d["armed"] and _pair(d) == _pair(doc) for _, d in docs)}
+
+
+class _Unsettled(OSError):
+    """A wait that says something about another one may not go before that one is settled on disk."""
+
+
 def _close(ctx, path, doc):
-    """Move a finished wait to reach/done/ (made on first use, root 700) and stop its timer."""
+    """Move a finished wait to reach/done/ (made on first use, root 700) and stop its timer. Not while it is still the
+    evidence for another of its pair: an older one it superseded, or a newer one whose undo must not run any more because
+    this one's ran after it."""
+    for _, d in _readable(ctx):
+        if d["final"] is None and _pair(d) == _pair(doc) and (
+                d["n"] < doc["n"] and not doc["armed"] or d["n"] > doc["n"] and d["armed"] and doc["undone"] is not None):
+            raise _Unsettled("%s is not settled yet" % d["run"])
     done = _folder(ctx) / "done"
     os.makedirs(done, mode=0o700, exist_ok=True)
     os.replace(path, done / path.name)
@@ -138,16 +159,14 @@ def _adopt(ctx, doc):
     boot = ctx.boot()
     if boot is None or doc["boot_id"] == boot[0]:
         return doc
-    before = doc["deadline"]
     now = ctx.now()
     deadline = min(doc["deadline"], now + REACH_S)
     doc = dict(doc, deadline=deadline, remind_at=min(doc["remind_at"], deadline - REMIND_S), boot_id=boot[0],
                boot_deadline=boot[1] + deadline - now)
     try:
         _save(ctx, doc)
-    except OSError:                   # a full disk never holds a put-back up. A wait that nothing can measure is over
-        if deadline < before:
-            doc = dict(doc, boot_deadline=boot[1])
+    except OSError:                   # not noted, so every look comes here again: only a fixed moment of this boot's own
+        doc = dict(doc, boot_deadline=min(doc["boot_deadline"], REACH_S))       # clock ends the wait, whatever the wall clock does
     return doc
 
 
@@ -278,7 +297,7 @@ def supersede(ctx, entry, loaded, run=None):
     """After a done run of `entry` (`run`, whose own armed file is left alone): a waiting check of its pair, or of the
     same action, is superseded (S10), so a put-back never undoes a newer run and at most one check waits per pair."""
     names = {entry.id, entry.undo} - {None}
-    for path, doc in waiting(ctx):
+    for path, doc in reversed(waiting(ctx)):                   # the oldest first, as in _sweep
         if doc["action"] in names and doc["run"] != run:
             _finish(ctx, path, doc, "superseded", loaded)
 
@@ -286,11 +305,12 @@ def supersede(ctx, entry, loaded, run=None):
 def _sweep(ctx, loaded):
     """Finish what a start that died between begin() and supersede() left: an older wait of a pair whose newer run is
     done (no longer armed) is superseded."""
-    docs = _readable(ctx)
-    for path, doc in docs:
-        if doc["final"] is None and any(d["n"] > doc["n"] and not d["armed"] and
-                                        {d["action"], d["undo"]} == {doc["action"], doc["undo"]} for _, d in docs):
-            _finish(ctx, path, doc, "superseded", loaded)
+    docs, each = _readable(ctx), _Each()
+    over = _superseded(docs)
+    for path, doc in sorted(docs, key=lambda pd: pd[1]["n"]):          # the oldest first: a newer one is its evidence
+        if doc["run"] in over:
+            each(_finish, ctx, path, doc, "superseded", loaded)
+    each.end()
 
 
 def after_crash(ctx, run):
@@ -359,6 +379,9 @@ def _handle(ctx, path, doc, loaded, after_restart):
     if doc["final"] is not None:
         _finish(ctx, path, doc, doc["final"], loaded)
         return False
+    if doc["run"] in _superseded(_readable(ctx)):      # what _sweep could not write down: never put back all the same
+        _finish(ctx, path, doc, "superseded", loaded)
+        return False
     if doc["undone"] is not None:             # its undo ran already; only the writing was cut off
         put_back(ctx, path, doc, loaded, doc["undone"]["reason"])
         return False
@@ -378,6 +401,17 @@ def _handle(ctx, path, doc, loaded, after_restart):
     return True
 
 
+def _undone_ok(ctx, doc):
+    """Did this wait's undo work, by its file or, when that could not be written, by its result in /run?"""
+    if doc["undone"] is not None:
+        return doc["undone"]["ok"]
+    try:
+        res = logs.read_result(ctx, doc["run"])
+    except (state.Broken, OSError):
+        return False
+    return res is not None and bool(res["undo_ok"])
+
+
 def put_back(ctx, path, doc, loaded, reason):
     """Run the paired undo for a run nobody checked in for (the caller holds the lock): its own run id "u"+run[1:],
     its own limit, the same checks as any run (the script's hash; never a game check here, the caller decided).
@@ -385,18 +419,19 @@ def put_back(ctx, path, doc, loaded, reason):
     never says undone while the result says failed), and the undo's own line with the reason. Result `undone` (or
     `failed` when the undo failed). One attention line: `put-back`, or `undo-failed` when it failed. What the undo did
     is noted in the reach file before any line is written, so a start that dies or cannot write (a full disk) finishes
-    the writing later and does not run the undo again. When even that note fails, the result in /run still knows it, so the
-    undo runs once more only after a restart."""
+    the writing later and does not run the undo again. When even that note fails, the result in /run still knows an undo
+    that worked, and it is not run again before a restart. One that failed there is tried again at every tick: a full disk
+    may be why it failed, and the phone may be cut off. But not once an older run of its pair was put back after it: the
+    setting is then as it was before both, and a late undo of the newer one would change it again."""
     from . import runner
     run = doc["run"]
     urun = runner.undo_run_id(run)
     title = _title(loaded, doc["action"])
     undo = loaded.actions.get(doc["undo"])
     if doc["undone"] is None:
-        with contextlib.suppress(state.Broken, OSError):
-            res = logs.read_result(ctx, run)
-            if res is not None and res["undo_ran"]:
-                doc = dict(doc, undone={"ran": True, "ok": bool(res["undo_ok"]), "reason": reason, "out": None})
+        older = [d for _, d in _readable(ctx) if d["n"] < doc["n"] and _pair(d) == _pair(doc)]
+        if _undone_ok(ctx, doc) or any(_undone_ok(ctx, d) for d in older):
+            doc = dict(doc, undone={"ran": True, "ok": True, "reason": reason, "out": None})
     written = doc["undone"] is not None
     if not written:
         out, ran = None, False

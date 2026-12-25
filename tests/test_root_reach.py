@@ -715,6 +715,55 @@ class ArmedTest(ReachCase):
                     self.was_put_back(run)
                     self.assertEqual(self.folder("work"), [])
 
+    def test_review_live_undo_excludes_a_second_tick_after_parent_death(self):
+        """Test process lifetime only. No systemd here to kill the orphan on behalf of the runner."""
+        import sys
+        started = self.ctx.lib / "undo-started"
+        release = self.ctx.lib / "release"
+        finished = self.ctx.lib / "finished"
+        overlap = self.ctx.lib / "overlap"
+        self.scripts(open_media_lan=f"""#!{sys.executable}
+import fcntl
+import time
+from pathlib import Path
+with open({str(started)!r}, 'a') as marker:
+    try:
+        fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        Path({str(overlap)!r}).touch()
+    else:
+        marker.write('ready')
+        marker.flush()
+        end = time.monotonic() + 8
+        while not Path({str(release)!r}).exists() and time.monotonic() < end:
+            time.sleep(0.01)
+        Path({str(finished)!r}).touch()
+""")
+        _, run = self.closed()
+        self.at(601)
+        parent = os.fork()
+        if parent == 0:
+            try:
+                reach.tick(self.ctx, run)
+            finally:
+                os._exit(1)
+        try:
+            limit = time.monotonic() + 5
+            while not (started.exists() and started.stat().st_size) and time.monotonic() < limit:
+                time.sleep(0.01)
+        finally:
+            os.kill(parent, signal.SIGKILL)
+            os.waitpid(parent, 0)
+        try:
+            self.assertTrue(started.exists() and started.stat().st_size, "first undo did not start")
+            reach.tick(self.ctx, run)
+            self.assertFalse(overlap.exists(), "two undo scripts ran together")
+        finally:
+            release.touch()
+            limit = time.monotonic() + 2
+            while not finished.exists() and time.monotonic() < limit:
+                time.sleep(0.01)
+
     def test_a_real_kill_while_the_script_runs(self):
         """SIGKILL to the start and its script, as the end of a unit or a power cut does it."""
         mark = self.ctx.lib / "started"
@@ -969,6 +1018,102 @@ class OrderTest(ReachCase):
             runner.start(self.ctx)
         return self.run_of(rec)
 
+    def test_review_superseded_close_must_never_reopen_ports(self):
+        """A successful check-in for the second close must leave the ports closed even if supersession could not be saved."""
+        for how in ("tick", "start", "boot"):
+            with self.subTest(recovery=how):
+                self.setUp()
+                self.ports.write_text("open\n")
+                _, older = self.closed()
+                self.at(300)
+                newer = self.cut_off(self.close, reach, "begin")
+                self.assertEqual(self.ports.read_text(), "close\n")
+                self.at(700)  # older due at 600, newer due at 900
+                with mock.patch.object(reach, "_save", side_effect=OSError(28, "disk full")), \
+                        mock.patch.object(logs, "_append", side_effect=OSError(28, "disk full")):
+                    try:
+                        if how == "tick":
+                            reach.tick(self.ctx, older)
+                        elif how == "boot":
+                            reach.boot(self.ctx)
+                        else:
+                            runner.start(self.ctx)
+                    except OSError as error:
+                        self.assertEqual(error.errno, 28)  # reporting the error to the unit is fine
+                during = self.ports.read_text().strip()
+                self.put(self.close.check_in(newer))
+                self.start()
+                states = [logs.read_result(self.ctx, run)["state"] for run in (older, newer)]
+                self.assertEqual((during, self.ports.read_text().strip(), states),
+                                 ("close", "close", ["superseded", "done"]))
+                self.assertEqual(reach.waiting(self.ctx), [])
+
+    def test_the_newer_wait_stays_until_the_older_one_is_settled(self):
+        """It is the only evidence that the older one may not be put back; here just the older one cannot be written."""
+        self.ports.write_text("open\n")
+        _, older = self.closed()
+        self.at(300)
+        newer = self.cut_off(self.close, reach, "begin")
+        real = reach._save
+
+        def save(ctx, doc):
+            if doc["run"] == older:
+                raise OSError(28, "No space left on device")
+            real(ctx, doc)
+        self.at(400)
+        self.put(self.close.check_in(newer))
+        with mock.patch.object(reach, "_save", save), self.assertRaises(OSError):
+            runner.start(self.ctx)
+        self.assertTrue(self.reach_file(newer).exists())
+        self.at(2000)
+        self.start()
+        self.assertEqual((self.ports.read_text().strip(), reach.waiting(self.ctx)), ("close", []))
+
+    def test_a_child_left_behind_does_not_keep_the_lock(self):
+        self.scripts(close_media_lan="#!/bin/sh\nsleep 4 &\necho ZEUS_STAGE=change\n")
+        began = time.monotonic()
+        _, run = self.closed()
+        self.tick(run)
+        self.assertLess(time.monotonic() - began, 3)
+        with state.lock(self.ctx):
+            pass
+        self.assertLess(time.monotonic() - began, 3)
+
+    def test_review_short_stage_write_then_successful_parent_write(self):
+        """Only the child has an eight-byte file limit. Its later setting change fits, as does the parent's probe."""
+        import sys
+        self.ports.write_text("open\n")
+        self.scripts(close_media_lan=f"""#!{sys.executable}
+import os
+import resource
+resource.setrlimit(resource.RLIMIT_FSIZE, (8, 8))
+os.write(1, b'ZEUS_STAGE=change\\n')
+with open({str(self.ports)!r}, 'w') as port:
+    port.write('close\\n')
+raise SystemExit(3)
+""")
+        rec, run = self.closed()
+        res = self.result(rec)
+        self.assertEqual((self.ports.read_text().strip(), res["state"], res["undo_ok"]),
+                         ("open", "failed", True), f"script output: {self.script_log(run)!r}, result: {res['state']}")
+
+    def test_review_unreadable_log_before_change_must_not_open_closed_ports(self):
+        self.ports.write_text("close\n")
+        self.scripts(close_media_lan="#!/bin/sh\nexit 2\n")
+        rec = self.close.record()
+        self.put(rec)
+        log = runner.log_path(self.ctx, self.run_of(rec))
+        real_open = open
+
+        def unreadable(path, *args, **kwargs):
+            if path == log:
+                raise OSError(5, "read failed")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", unreadable):
+            self.start()
+        self.assertEqual((self.ports.read_text().strip(), self.result(rec)["state"]), ("close", "stopped"))
+
     def test_a_second_change_cut_off_in_its_script(self):
         for how in ("start", "boot", "tick of the older", "tick of the newer"):
             with self.subTest(how):
@@ -1008,6 +1153,42 @@ class OrderTest(ReachCase):
                 self.put(self.open.check_in(b))
                 self.start()
                 self.assertEqual((logs.read_result(self.ctx, b)["state"], self.ports.read_text()), ("done", "open\n"))
+
+    def test_review_retry_must_not_reverse_an_older_restoration(self):
+        """An interrupted open must come off before the older close, including across retries after ENOSPC."""
+        self.ports.write_text("open\n")
+        # Only the first undo of the interrupted open fails. Both original actions run normally.
+        failed_once = self.ctx.lib / "first-undo-failed"
+        self.scripts(close_media_lan=f"""#!/bin/sh
+echo ZEUS_STAGE=change
+case "$ZEUS_ROOT_RUN" in
+    u*) if [ ! -f "{failed_once}" ]; then
+            echo "$ZEUS_ROOT_RUN" > "{failed_once}"
+            exit 3
+        fi ;;
+esac
+echo close > "{self.ports}"
+""")
+        _, older = self.closed()
+        self.assertEqual(self.ports.read_text(), "close\n")
+        self.at(300)
+        newer = self.cut_off(self.open, runner, "run_entry")
+        self.assertEqual(self.ports.read_text(), "open\n")
+        self.at(700)
+        with mock.patch.object(reach, "_save", side_effect=OSError(28, "disk full")), \
+                mock.patch.object(logs, "_append", side_effect=OSError(28, "disk full")):
+            try:
+                reach.tick(self.ctx, older)
+            except OSError as error:
+                self.assertEqual(error.errno, 28)
+        self.assertEqual(failed_once.read_text().strip(), runner.undo_run_id(newer))
+        # Room is available again. Either defer the dependent undo or preserve its already successful result.
+        self.tick(newer)
+        self.tick(older)
+        self.assertEqual(reach.waiting(self.ctx), [])
+        states = [logs.read_result(self.ctx, run)["state"] for run in (older, newer)]
+        self.assertEqual(self.ports.read_text().strip(), "open", f"old/new results: {states}")
+        self.assertEqual(states[0], "undone")
 
     def test_a_start_that_dies_before_it_says_waiting(self):
         """The script ended well, so nothing is half done: the phone can still check in."""
@@ -1143,8 +1324,8 @@ class TroubleTest(ReachCase):
         self.assertEqual(self.script_log("u" + run[1:]).count("open u"), 1)
         self.assertFalse(self.reach_file(run).exists())
 
-    def test_a_failed_change_whose_log_cannot_be_trusted_is_undone(self):
-        """Nobody knows then whether it said ZEUS_STAGE=change: an undo too many changes nothing, one too few stays."""
+    def test_a_failed_change_is_undone_whatever_happens_to_its_log(self):
+        """Its output is read as it comes: neither a log that cannot be written nor one that cannot be read matters."""
         real_open, real_write = open, os.write
 
         def bad_open(path, *args, **kwargs):
@@ -1153,18 +1334,32 @@ class TroubleTest(ReachCase):
             return real_open(path, *args, **kwargs)
 
         def bad_write(fd, data):
-            if data == b"\n":
+            if b"ZEUS_STAGE" in data:
                 raise OSError(28, "No space left on device")
             return real_write(fd, data)
-        for how, stage in (("not read", "echo ZEUS_STAGE=change\n"), ("not written", "")):
+        for how in ("not read", "not written"):
             with self.subTest(how):
                 self.setUp()
-                self.scripts(close_media_lan="#!/bin/sh\n%sexit 1\n" % stage, open_media_lan=OPEN_SCRIPT)
+                self.scripts(close_media_lan="#!/bin/sh\necho ZEUS_STAGE=change\nexit 1\n", open_media_lan=OPEN_SCRIPT)
                 self.close = Phone(self.ctx, action="close-media-lan")
-                with mock.patch("builtins.open", bad_open) if stage else mock.patch.object(runner.os, "write", bad_write):
+                with mock.patch("builtins.open", bad_open) if how == "not read" else mock.patch.object(runner.os, "write", bad_write):
                     _, run = self.closed()
                 res = logs.read_result(self.ctx, run)
                 self.assertEqual((res["state"], res["undo_ran"], res["undo_ok"]), ("failed", True, True))
+
+    def test_review_unwritable_boot_adoption_must_bound_the_wait(self):
+        _, run = self.closed()
+        self.at(60)
+        (self.ctx.run / "results" / (run + ".json")).unlink()
+        self.ctx.boot = lambda: ("second-boot", 10 + elapsed)
+        elapsed = 0
+        with mock.patch.object(reach, "_save", side_effect=OSError(28, "disk full")):
+            reach.boot(self.ctx)
+            for elapsed in range(60, 721, 60):
+                self.at(60 + elapsed - (300 if elapsed >= 300 else 0))  # one wall correction
+                reach.tick(self.ctx, run)
+        self.assertEqual(logs.read_result(self.ctx, run)["state"], "undone",
+                         "still waiting after twelve minutes of boot time")
 
     def test_a_restart_with_a_full_disk_still_puts_back(self):
         """The new boot's clock cannot be noted, nor any line: the undo runs all the same, for every run that is due."""
@@ -1175,7 +1370,7 @@ class TroubleTest(ReachCase):
                     self.setUp()
                     _, run = self.closed()
                     self.at(-7200 if behind else 700)
-                    self.ctx.boot = lambda: ("another-boot", 40.0)
+                    self.ctx.boot = lambda: ("another-boot", 640.0 if behind else 40.0)     # behind: ten minutes after the boot
                     with mock.patch.object(reach, "_save", side_effect=full), mock.patch.object(logs, "_append", side_effect=full):
                         with self.assertRaises(OSError):
                             if how == "boot":
