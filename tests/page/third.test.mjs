@@ -129,6 +129,38 @@ test("and it stays shown while the history cannot be read", async (t) => {
   assert.match(await page.locator("main").innerText(), /could not be put back/i);
 });
 
+test("a wait of another browser: the list does not promise a check-in", async (t) => {
+  const { page, calls } = await phone(t, { result: () => ({ json: waiting }) });
+  await page.getByRole("button", { name: /Back to the list/ }).click();
+  await page.getByRole("heading", { name: "Zeus", exact: true }).waitFor();
+  const text = await page.locator("main").innerText();
+  assert.ok(!/goes on with it/.test(text), text);
+  assert.match(text, /open Zeus in the browser you started it from/);
+  assert.ok(!calls.some((c) => c.name === "reach"));
+});
+
+test("tries without an answer are asked for slowly", async (t) => {
+  const many = [];
+  for (let i = 0; i < 8; i++) { const n = String.fromCharCode(67 + i).repeat(42) + "A"; many.push({ nonce: n, run: await runId(n), action, ref: "2".repeat(16) }); }
+  const { page, calls } = await phone(t, { result: (body) => ({ json: { ...idle, run: body.run || null } }) }, many);
+  await page.getByRole("heading", { name: /Working/ }).waitFor();
+  await page.waitForTimeout(500);
+  const before = calls.length;
+  await page.waitForTimeout(6000);
+  assert.ok(calls.length - before < 24, (calls.length - before) + " calls in 6 s: more than 240 a minute are refused");
+});
+
+test("after a reload the words say what to do when the PC asks nothing", async (t) => {
+  const { page } = await phone(t, {
+    result: () => refuse(403, "This login may not use the key page."),
+    enrol: (body) => (body.keys ? { json: { sent: true } } : { json: setup }),
+  });
+  await submit(page, 1);
+  await page.reload();
+  await page.locator(".words").waitFor();
+  assert.match(await page.locator("main").innerText(), /Does the PC ask you nothing\?/);
+});
+
 async function submit(page, byte) {
   await page.getByLabel("Pairing code").fill("123456");
   await page.evaluate((byte) => {

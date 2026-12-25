@@ -37,3 +37,9 @@ class ThirdHistory(GateCase):
         self.ctx.now.t -= 900
         self.record(2, False, logged=False)
         self.assertEqual(self.unresolved(), [self.action])
+
+    def test_only_a_line_with_an_end_speaks_for_a_result(self):
+        """A second handing-over of the same try is refused with the same run id; its line says nothing about the setting."""
+        self.record(1, False, logged=False)
+        logs.append_run(self.ctx, dict(run="r%020x" % 1, action=self.action, outcome="refused", reason="used-nonce"))
+        self.assertEqual(self.unresolved(), [self.action])

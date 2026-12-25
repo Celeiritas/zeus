@@ -282,7 +282,8 @@ class Calls:
                     x = _object(raw)
                     if x.get("action") not in pair_of:
                         continue
-                    pending.pop(x.get("run"), None)        # its line is there, so the log's order speaks for it
+                    if x.get("outcome") in ("done", "failed", "undone"):
+                        pending.pop(x.get("run"), None)    # the line of its end is there, so the log's order speaks for it
                     if pair_of[x["action"]] in last:
                         continue
                     if x.get("reach") == "undo-failed" or x.get("undo_ok") is False:

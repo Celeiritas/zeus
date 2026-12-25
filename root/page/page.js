@@ -240,7 +240,12 @@ function watch(run, first = null) {
   w.asked = first ? Promise.resolve() : ask();
   (async () => {
     await w.asked;
-    while (w.on) { await sleep(w.shown ? POLL_MS : 2 * POLL_MS); if (w.on) await ask(); }
+    while (w.on) {
+      const slow = () => !w.shown && !(w.res && w.res.state);          // no answer yet, and nobody looks: every 5 s
+      await sleep(w.shown || slow() ? POLL_MS : 2 * POLL_MS);
+      for (let i = 1; i < 5 && slow(); i++) await sleep(POLL_MS);
+      if (w.on) await ask();
+    }
   })();
   return w;
 }
@@ -263,7 +268,9 @@ async function home() {
   const item = (a) => h("li", {}, button(a.title, () => ask(a), "", a.icon));
   const history = Array.isArray(lines) ? lines.filter((x, _, all) => !(ofUndo(x) && all.some((y) => PUT_BACK[y.reach] && y.run === "r" + x.run.slice(1)))) : [];
   const notBack = [...new Set([...(Array.isArray(unsolved) ? unsolved : []), ...broken])], bad = notBack.length > 0;
-  homeView = show("Zeus", still.map((w) => [h("p", {}, w.res.state === "waiting" ? "This waits for your phone's check-in, and this page goes on with it: " + titleOf(w.res.action) + "."
+  homeView = show("Zeus", still.map((w) => [h("p", {}, w.res.state === "waiting" && !tries.nonceOf(w.run)
+    ? titleOf(w.res.action) + ": this will be undone soon. To keep it, open Zeus in the browser you started it from."
+    : w.res.state === "waiting" ? "This waits for your phone's check-in, and this page goes on with it: " + titleOf(w.res.action) + "."
     : "This may still be running: " + (titleOf(tries.actionOf(w.run)) || "a change") + "."), button("Look at it", () => { away.delete(w.run); follow(w.run, w.res); }, "", "clock")]),
     notBackLines(notBack),
     h("p", { class: "quiet" }, (bad || quiet || away.size || still.length ? "" : "Nothing is waiting for you. ") + "Choose something below; you confirm it with your fingerprint."),
@@ -578,7 +585,8 @@ async function loadWords() {
 /** The owner's last steps. wrongCode: how to go back to the code, while this page still has the keys. */
 function compare(words, wrongCode = null, unsure = false) {
   const again = h("p", {}, "At the PC, press Ctrl and C together. Then run ", h("b", {}, "sudo zeus-root enroll"), " again.");
-  show("Finish at the PC", unsure && h("p", {}, "The server did not answer, but the PC may have the keys. Does it ask you something? Then go on here. If not, open “Something wrong?” and type the code again."),
+  show("Finish at the PC", !wrongCode && h("p", {}, "Does the PC ask you nothing? Then it did not get the keys: start again there, as under “Something wrong?”."),
+    unsure && h("p", {}, "The server did not answer, but the PC may have the keys. Does it ask you something? Then go on here. If not, open “Something wrong?” and type the code again."),
     h("ol", { class: "todo" },
     h("li", {}, h("p", {}, "The PC shows a device and a login. Are they yours? Then type ", h("b", {}, "yes"), " there.")),
     h("li", {}, h("p", {}, "Type these five words there, all on one line. Then press Enter:"),
