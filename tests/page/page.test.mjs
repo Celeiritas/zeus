@@ -154,6 +154,9 @@ const heading = () => page.locator("h1").innerText();
 const shows = (text, timeout = 8000) => page.locator("main:not(:has-text('Opening…')) h1", { hasText: text }).waitFor({ timeout }).catch(async () => {
   throw new Error(`not shown: "${text}", but: ${(await page.locator("body").innerText()).slice(0, 600)}\n${problems.join("\n")}`);
 });
+const works = () => page.getByText("Works", { exact: true }).waitFor({ timeout: 8000 }).catch(async () => {
+  throw new Error("the key did not work: " + (await page.locator("main").innerText()));
+});
 const open = async (hash = "") => { await page.goto("about:blank"); await page.goto(ORIGIN + "/" + hash); };
 const main = () => page.locator("button.main");
 const press = async (name) => page.getByRole("button", { name, exact: false }).first().click();
@@ -263,7 +266,7 @@ async function register() {
   await press("Check the keys");
   await shows("The keys of this phone");
   await page.getByRole("button", { name: BT }).click();
-  await page.getByText("Works", { exact: true }).waitFor({ timeout: 8000 });
+  await works();
   assert.equal(await page.evaluate(() => localStorage.getItem("zeus-root/words")), null, "over once a key works");
 }
 
@@ -273,7 +276,7 @@ test("the check of every key", async () => {
   await press("Check the keys");
   await shows("The keys of this phone");
   await page.getByRole("button", { name: BT }).click();
-  await page.getByText("Works", { exact: true }).waitFor({ timeout: 8000 });
+  await works();
   await screen("keys");
   assert.equal((await outcomes()).at(-1), "key-checked");
   await page.evaluate(() => localStorage.removeItem("zeus-root/keys"));
@@ -702,7 +705,7 @@ test("a run under way comes before saved words and before a registration", async
 });
 
 test("a run that never gets an end does not hold the page", async () => {
-  tamper = (name, data) => (name === "result" && JSON.parse(data).run ? JSON.stringify({ ...JSON.parse(data), state: "running" }) : undefined);
+  tamper = (name, data) => (sent() && name === "result" && JSON.parse(data).run ? JSON.stringify({ ...JSON.parse(data), state: "running" }) : undefined);
   await confirm("#restart-bluetooth");
   await says(/The server is doing it now/);
   assert.equal(await page.getByRole("button").count(), 0);
@@ -741,7 +744,7 @@ test("a put-back that failed is not called done", async () => {
   assert.ok(!(await text()).includes("Nothing is waiting"));
   await press("Check the keys");                           // a check of a key sets nothing right
   await page.getByRole("button", { name: BT }).click();
-  await page.getByText("Works", { exact: true }).waitFor({ timeout: 8000 });
+  await works();
   await press("Back to the list");
   await shows("Zeus");
   assert.match(await text(), /could not be put back. Look at it at the PC/);

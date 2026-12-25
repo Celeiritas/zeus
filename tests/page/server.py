@@ -16,6 +16,7 @@ sys.path[:0] = [str(REPO), str(REPO / "root")]
 
 from tests import root_support as rs                                   # noqa: E402
 from zeus_root import config, enroll, logs, reach, runner, state      # noqa: E402
+from zeus_root_gate import store                                     # noqa: E402
 
 PLACES = {"{{SERVER}}": "the server"}
 
@@ -88,7 +89,10 @@ class Server:
         return True
 
     def do_forget_tries(self):
-        (self.store / "state.json").unlink(missing_ok=True)
+        """The limit of 10 tries in 10 minutes starts anew. Only that: the last exp of the phone stays, as in a real gate, or
+        two tries within one second would get the same one and the page would refuse the second as an older try."""
+        with store.Store(self.store, self.ctx.now).change() as doc:
+            doc["begins"] = {}
         return True
 
     def do_enroll(self):
