@@ -41,9 +41,11 @@ import contextlib
 import hashlib
 import hmac
 import os
+import queue
 import select
 import signal
 import subprocess
+import threading
 import time
 from typing import NamedTuple, Optional
 
@@ -59,6 +61,7 @@ STAGE_LINE = b"ZEUS_STAGE=change"
 REACH_SCHEMA = {"type": str, "run": str, "seen": dict}
 ASSERTION_FIELDS = ("clientDataJSON", "authenticatorData", "signature")
 _OPEN = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+LOG_CHUNKS, LOG_WAIT_S = 256, 2    # at most 256 pieces of 64 KB wait for the disk; at the end 2 s, twice
 _LOG_OPEN = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 # The runner's own reasons (contract §8e): reason -> (class, attention kind or None, root's sentence for the key page).
@@ -216,10 +219,36 @@ class _Stage:
         return self.seen or self.tail.rstrip(b"\r").endswith(STAGE_LINE)
 
 
+class _Log:
+    """Writes a script's output to its log in a thread of its own, so a slow disk never holds up who reads the output and
+    watches the time. At most LOG_CHUNKS pieces wait; what comes on top is lost, as is what cannot be written."""
+
+    def __init__(self, fd):
+        self.fd, self.queue = os.dup(fd), queue.Queue(LOG_CHUNKS)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        for data in iter(self.queue.get, None):
+            with contextlib.suppress(OSError):
+                while data:
+                    data = data[os.write(self.fd, data):]
+        os.close(self.fd)
+
+    def put(self, data):
+        with contextlib.suppress(queue.Full):
+            self.queue.put_nowait(data)
+
+    def end(self):
+        """Wait for what is queued, LOG_WAIT_S at most: a disk that hangs keeps the thread, not the start."""
+        with contextlib.suppress(queue.Full):
+            self.queue.put(None, timeout=LOG_WAIT_S)
+        self.thread.join(LOG_WAIT_S)
+
+
 def _follow(proc, out, log, limit_s):
     """Drain the script's output into its log until it ends or limit_s is over (then its whole group is killed). Returns
-    (staged, timed_out). What cannot be written is lost; the script never waits for the disk. A child that lives on and
-    keeps the pipe open is not waited for."""
+    (staged, timed_out). A child that lives on and keeps the pipe open is not waited for."""
     stage, end, timed_out = _Stage(), time.monotonic() + limit_s, False
     os.set_blocking(out, False)
 
@@ -232,9 +261,7 @@ def _follow(proc, out, log, limit_s):
             if not data:
                 return True                       # every writer is gone
             stage.feed(data)
-            with contextlib.suppress(OSError):
-                while data:
-                    data = data[os.write(log, data):]
+            log.put(data)
         return False
     closed = False
     while proc.poll() is None:
@@ -285,8 +312,11 @@ def run_entry(ctx, entry, run, limit_s, log_path):
                 return ScriptOutcome(127, False, round(time.monotonic() - t0, 3), False, False)
             finally:
                 os.close(into)
-            staged, timed_out = _follow(proc, out, fd, limit_s)
-            return ScriptOutcome(proc.returncode, staged, round(time.monotonic() - t0, 3), timed_out, True)
+            log = _Log(fd)
+            staged, timed_out = _follow(proc, out, log, limit_s)
+            secs = round(time.monotonic() - t0, 3)
+            log.end()
+            return ScriptOutcome(proc.returncode, staged, secs, timed_out, True)
         finally:
             os.close(out)
     finally:
@@ -344,7 +374,11 @@ def _locked_start(ctx):
     s = _Start(ctx, loaded, problem)
     for_undo = loaded if problem is None else load_or_problem(ctx, False)[0]
     if for_undo is not None:
-        s.ran = reach.due(ctx, for_undo) > 0
+        try:
+            s.ran = reach.due(ctx, for_undo) > 0
+        except OSError:                   # something about a wait could not be read or written
+            _check_ins_only(s)
+            raise
     if problem is not None:
         logs.attention(ctx, "file-rules", "Root's own files break the ownership or mode rules (%s); nothing runs "
                        "until they are fixed" % problem, None)
@@ -356,6 +390,15 @@ def _locked_start(ctx):
         _entry(s, path)
     _cap_line(ctx, s.over_cap)
     return 0
+
+
+def _check_ins_only(s):
+    """A start that could not settle every wait still takes the check-ins: one that comes in time counts, whatever is wrong with
+    another wait. Nothing else is taken; it waits in the inbox for a start that can. Each check-in on its own, because its
+    decision is kept (reach._keep) even when its line cannot be written."""
+    for path in take.take(s.ctx, s.ctx.run / "inbox", "run", only="reach-").paths:
+        with contextlib.suppress(OSError):
+            _entry(s, path, check_in=True)
 
 
 def _cap_line(ctx, count):
@@ -455,7 +498,8 @@ def _opened(s, path):
     return False
 
 
-def _entry(s, path):
+def _entry(s, path, check_in=False):
+    """check_in: nothing but a check-in is taken here, whatever the entry's name says."""
     ctx = s.ctx
     if not _opened(s, path):
         return
@@ -468,6 +512,8 @@ def _entry(s, path):
     except Malformed:
         take.quarantine(ctx, path, None, "malformed", data=data)
         return
+    if check_in and rec["type"] != "reach":
+        return                    # it stays in work/, so the next start spends its nonce and sets it aside (leftovers)
     if rec["type"] == "reach":
         _check_in(s, rec)
     elif s.problem is not None:
@@ -697,6 +743,8 @@ def _run(s, rec, run, entry, v):
     if undo_out is not None:
         line["undo"] = {"run": undo_run_id(run), "action": entry.undo, "exit": undo_out.exit, "secs": undo_out.secs,
                         "timed_out": undo_out.timed_out}
+    if armed and undo_ok:             # noted before any line, so a start that dies or cannot write does not undo it again
+        reach.note_undone(ctx, run, undo_out)
     # the result first, as in a put-back: when the line cannot be written, it still says that the undo ran
     logs.write_result(ctx, run, state="failed", undo_ran=undo_ran, undo_ok=undo_ok,
                       sentence=sentence("failed-undone" if undo_ok else "failed-undo-failed", entry.title))

@@ -53,13 +53,13 @@ def _kind(mode):
     return "other"
 
 
-def take(ctx, src, prefix, limit=TAKE_LIMIT):
+def take(ctx, src, prefix, limit=TAKE_LIMIT, only=""):
     """Rename up to `limit` entries of src, of every kind, into run/work/<prefix>-<ns>-<n>-<hex>. A name that vanished
-    in between is skipped. Nothing is opened or followed here."""
+    in between is skipped. Nothing is opened or followed here. only: just the names that begin with it."""
     if not re.fullmatch(r"[a-z]{1,16}", prefix):
         raise ValueError("a take prefix is a short lowercase word")
     with os.scandir(src) as it:
-        names = sorted(e.name for e in it)
+        names = sorted(e.name for e in it if e.name.startswith(only))
     if _after_listing is not None:
         _after_listing(names)
     work, ns, paths = ctx.run / "work", time.time_ns(), []

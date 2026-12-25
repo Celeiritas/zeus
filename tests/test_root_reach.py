@@ -1062,13 +1062,93 @@ class OrderTest(ReachCase):
                 raise OSError(28, "No space left on device")
             real(ctx, doc)
         self.at(2000)
-        with mock.patch.object(reach, "_save", save), self.assertRaises(OSError):
+        with mock.patch.object(reach, "_save", save), mock.patch.object(logs, "_append", side_effect=OSError(28, "full")), \
+                self.assertRaises(OSError):
             runner.start(self.ctx)
         self.assertEqual(self.ports.read_text().strip(), "close")
         self.assertTrue(self.reach_file(newer).exists())
         self.start()
         self.assertEqual((self.ports.read_text().strip(), reach.waiting(self.ctx)), ("close", []))
         self.assertEqual([logs.read_result(self.ctx, r)["state"] for r in (older, newer)], ["superseded", "undone"])
+
+    def test_a_wait_that_does_not_open(self):
+        """Nobody knows whether it followed this one, so the put-back waits; but not for ever, the phone may be cut off."""
+        self.ports.write_text("open\n")
+        _, run = self.closed()
+        other = "r" + "9" * 20
+        self.reach_file(other).write_text("{}")
+        real = reach._load
+
+        def load(path):
+            if path == self.reach_file(other):
+                raise OSError(5, "Input/output error")
+            return real(path)
+        with mock.patch.object(reach, "_load", load):
+            for t, setting in ((601, "close"), (899, "close"), (901, "open")):
+                self.at(t)
+                with self.assertRaises(OSError):
+                    reach.tick(self.ctx, run)
+                self.assertEqual(self.ports.read_text().strip(), setting, t)
+            self.assertTrue(self.reach_file(run).exists())          # still evidence for the one nobody can read
+            rec = self.close.record()                                # and no new change starts: its place would be a guess
+            self.put(rec)
+            with self.assertRaises(OSError):
+                runner.start(self.ctx)
+        self.assertEqual((self.ports.read_text().strip(), logs.read_result(self.ctx, self.run_of(rec))), ("open", None))
+
+    def test_notes_are_root_s_and_go_with_their_wait(self):
+        _, run = self.closed()
+        note = self.ctx.run / "reach" / (run + ".json")
+        self.ctx.boot = lambda: ("another-boot", 40.0)
+        with mock.patch.object(state, "write_file", side_effect=OSError(28, "full")), self.assertRaises(OSError):
+            reach.boot(self.ctx)                                     # neither disk nor memory takes it: it is asked again
+        self.assertFalse(note.exists())
+        real = state.write_file
+
+        def full(path, *args, **kwargs):
+            if path.parent == self.ctx.lib / "reach":
+                raise OSError(28, "full")
+            return real(path, *args, **kwargs)
+        with mock.patch.object(state, "write_file", full):
+            reach.boot(self.ctx)
+        self.assertEqual((note.stat().st_mode & 0o777, note.parent.stat().st_mode & 0o777), (0o600, 0o700))
+        self.at(601)
+        self.tick(run)
+        self.assertFalse(note.exists() or self.reach_file(run).exists())
+
+    def test_a_check_in_counts_although_another_wait_does_not_open(self):
+        self.ports.write_text("open\n")
+        _, run = self.closed()
+        other = "r" + "9" * 20
+        self.reach_file(other).write_text("{}")
+        real = reach._load
+
+        def load(path):
+            if path == self.reach_file(other):
+                raise OSError(5, "Input/output error")
+            return real(path)
+        self.at(500)
+        self.put(self.close.check_in(run)).rename(self.ctx.run / "inbox" / ("reach-" + run))       # as the gate names it
+        late = self.open.record()
+        self.put(late)
+        with mock.patch.object(reach, "_load", load):
+            with self.assertRaises(OSError):
+                runner.start(self.ctx)
+            self.assertEqual(logs.read_result(self.ctx, run)["state"], "done")
+            self.at(3000)
+            with self.assertRaises(OSError):
+                reach.tick(self.ctx, run)
+        self.assertEqual((self.ports.read_text().strip(), logs.read_result(self.ctx, self.run_of(late))), ("close", None))
+
+    def test_no_check_in_for_what_is_decided_already(self):
+        _, older = self.closed()
+        self.at(300)
+        newer = self.cut_off(self.close, reach, "begin")
+        loaded = runner.load_or_problem(self.ctx)[0]
+        self.assertFalse(reach.check_in(self.ctx, self.close.check_in(older), loaded))       # a newer one followed it
+        reach.note_undone(self.ctx, newer, None)
+        self.assertFalse(reach.check_in(self.ctx, self.close.check_in(newer), loaded))       # its undo ran
+        self.assertTrue(self.reach_file(older).exists() and self.reach_file(newer).exists())
 
     def test_a_child_left_behind_does_not_keep_the_lock(self):
         self.scripts(close_media_lan="#!/bin/sh\nsleep 4 &\necho ZEUS_STAGE=change\n")
@@ -1382,13 +1462,17 @@ class TroubleTest(ReachCase):
         """The new boot's clock cannot be noted, nor any line: the undo runs all the same, for every run that is due."""
         full = OSError(28, "No space left on device")
         for how in ("boot", "tick", "start"):
-            for behind in (False, True):                       # the wall clock came back hours behind: nothing measures the wait
+            for behind in (False, True):                       # the wall clock came back hours behind: only the boot clock counts
                 with self.subTest(how, behind=behind):
                     self.setUp()
                     _, run = self.closed()
                     self.at(-7200 if behind else 700)
-                    self.ctx.boot = lambda: ("another-boot", 640.0 if behind else 40.0)     # behind: ten minutes after the boot
                     with mock.patch.object(reach, "_save", side_effect=full), mock.patch.object(logs, "_append", side_effect=full):
+                        self.ctx.boot = lambda: ("another-boot", 40.0)
+                        if behind:
+                            self.assertEqual(reach.boot(self.ctx), 0)
+                            self.waits(run)
+                            self.ctx.boot = lambda: ("another-boot", 641.0)      # ten minutes after it was first seen
                         with self.assertRaises(OSError):
                             if how == "boot":
                                 reach.boot(self.ctx)
