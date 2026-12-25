@@ -44,3 +44,8 @@ jobs:
         run: npm install --no-audit --no-fund && npx playwright install --with-deps chromium
       - name: The Throne page
         run: bash tests/throne/run.sh argus-ui
+      - name: The key page
+        # root/page in the same browser, with a virtual fingerprint reader, against the real gate and runner (tests/page/).
+        run: |
+          python3 -m venv "$RUNNER_TEMP/rootpy" && "$RUNNER_TEMP/rootpy/bin/pip" install cryptography
+          PYTHON="$RUNNER_TEMP/rootpy/bin/python" bash tests/page/run.sh argus-ui

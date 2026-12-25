@@ -1,9 +1,18 @@
 # Changelog
 
+## 0.9.2 – 2026-12-24
+The key page (Z4), what the owner sees on the phone. Still nothing is installed and nothing runs on a server.
+- **`root/page/`**: the list with the last runs, the question before the fingerprint, the run and its check-in, put back, refused, a server that does not answer, the check of every key, and the first registration. `docs/key-page/` has pictures.
+- **It signs only what it asked for itself.** The gate's answer is checked against the page's own list, address and clock, and against the last try this phone signed. The button works only after its words were on screen for a second.
+- **It shows no text that came through the gate** unless it knows it word for word: a gate that was taken over could else write "type these words at the PC". Of a script's steps it shows only the numbers. A change that could not be put back stays on the list until its pair is set right, however many runs follow.
+- **It stays with a run until its end**: a busy gate, a lost answer or a line that is cut is said, and the check-in goes on. A run that waits comes before the list and before a registration.
+- **`tests/page/run.sh`** drives the main screens in Chromium with a virtual fingerprint reader, against the real gate, runner and scripts.
+
 ## 0.9.1 – 2026-12-24
 The owner's commands for root actions (Z2c, zeus-root 0.2.1). Still nothing is installed and nothing runs on a server.
 - **`zeus-root enroll`** registers the phone's keys at the terminal of {{PC}}: a 10-minute window, a pairing code, one key per action, and two answers: is this your phone (yes), and the five words the phone shows, typed. The terminal never shows the words itself. Nothing is written before both, and no pipe can answer.
 - **`keys`, `revoke`, `rebind`, `pause`, `resume`, `verify-log`.** A revoked key stays in the file, so the log can still be checked. `rebind` moves a phone's keys to its new device id after its Tailscale app was reinstalled. `verify-log` checks the chain, every signature, and that the phone signed the very action of each line (accepted lines now also hold the nonce, `exp` and `params`).
+- **Fixes from an outside review:** root reads a script's output as it comes, so a full or broken disk no longer decides whether a failed change is undone; a restart with a full disk still puts back what is due, one put-back that cannot be written holds no other up, and a change that a newer one followed is never put back; what root decides about a wait goes into a note in memory when the disk takes none, so a full disk never makes it forget; a slow disk never lets a script run past its limit; a check-in that comes in time counts whatever is wrong with another wait; a script keeps root's lock as long as it lives; `revoke` asks again when the keys of that device changed meanwhile; a phone name that repeats the five words registers nothing.
 - **Fixes from the hostile review** (same version, before merge): a gate that was taken over cannot hold root's lock or fill the log during a registration; root asks Tailscale itself which device registers; `revoke` ends every key of a device and says what still works; answers typed before the question do not count, and everything the owner judges is on that terminal; a closed terminal closes the window.
 
 ## 0.9.0 – 2026-12-24

@@ -136,7 +136,7 @@ class RequestTest(GateCase):
     def test_the_good_request(self):
         for path in ("/history", "/api/history"):
             status, headers, body = self.gate.request(path, {})
-            self.assertEqual((status, json.loads(body)), (200, {"lines": []}))
+            self.assertEqual((status, json.loads(body)), (200, {"lines": [], "unsolved": []}))
         self.assertEqual(sorted(headers), sorted([
             ("Content-Type", "application/json"), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
             ("Content-Length", str(len(body))), ("Connection", "close")]))
@@ -277,7 +277,7 @@ class RequestTest(GateCase):
     def test_bytes_after_the_body_are_not_a_second_request(self):
         one = "\r\n".join(["POST /history HTTP/1.1"] + ["%s: %s" % kv for kv in self.gate.headers(b"{}")]).encode()
         status, _, body = self.gate.raw((one + b"\r\n\r\n{}") * 2)
-        self.assertEqual((status, body), (200, b'{"lines":[]}'))
+        self.assertEqual((status, body), (200, b'{"lines":[],"unsolved":[]}'))
 
     def test_the_order_of_the_rules(self):
         """A request that breaks every rule is told the first; each repair shows the next (design: 'in this order')."""
@@ -838,12 +838,78 @@ class ResultTest(GateCase):
 
 
 class HistoryTest(GateCase):
+    def test_review_failure_before_the_monthly_tail_is_still_unresolved(self):
+        action = "close-media-lan"
+        logs.append_run(self.ctx, {"run": "r" + "f" * 20, "action": action, "outcome": "done", "reach": "undo-failed"})
+        self.assertEqual(self.ok(self.gate.call("history"))["unsolved"], [action])
+        # Keep all records in the same month. Use real chained lines, without filling the filesystem.
+        for i in range(1900):
+            logs.append_run(self.ctx, {"run": "r%020x" % i, "action": "self-test", "outcome": "refused",
+                                       "reason": "rate-limit", "class": "other",
+                                       "seen": {"node": "phone", "login": "owner@example.com",
+                                                "ip": PHONE_IP, "node_id": "nTEST1CNTRL"}})
+        self.assertGreater(next(self.ctx.log.glob("runs-*.jsonl")).stat().st_size, 512 * 1024)
+        answer = self.ok(self.gate.call("history"))
+        self.assertEqual(answer["unsolved"], [action])
+        self.assertEqual(sum(x["outcome"] == "refused" for x in answer["lines"]), 10)
+
+    def test_review_inline_restoration_clears_an_older_failure(self):
+        action = "close-media-lan"
+        for i, restored in enumerate((False, True)):
+            logs.append_run(self.ctx, {"run": "r%020x" % i, "action": action, "outcome": "failed",
+                                       "undo_ran": True, "undo_ok": restored})
+            self.assertEqual(self.ok(self.gate.call("history"))["unsolved"], [] if restored else [action])
+
+    def test_review_failed_undo_with_only_a_result_is_visible(self):
+        """A pending log write must not leave the page with an empty list of unresolved failures."""
+        action = "close-media-lan"
+        run = self.approved(self.close_ports, action)
+        self.runner()
+        self.ctx.now.t += 601
+        failed = runner.ScriptOutcome(3, True, 0.1, False, True)
+        with mock.patch.object(runner, "run_entry", return_value=failed), \
+                mock.patch.object(logs, "_append", side_effect=OSError(28, "disk full")):
+            try:
+                reach.tick(self.ctx, run)
+            except OSError as error:
+                self.assertEqual(error.errno, 28)
+        result = self.ok(self.gate.call("result", {"run": run}))
+        self.assertEqual((result["state"], result["undo_ok"]), ("failed", False))
+        self.assertEqual(self.ok(self.gate.call("history"))["unsolved"], [action])
+
     def test_refusals_do_not_push_a_run_out_of_sight(self):
         logs.append_run(self.ctx, {"run": "r" + "1" * 20, "action": "self-test", "outcome": "undone"})
         for i in range(30):
             logs.append_run(self.ctx, {"run": None, "outcome": "refused", "class": "garbage", "reason": "malformed"})
         lines = self.ok(self.gate.call("history"))["lines"]
         self.assertEqual([x["outcome"] for x in lines], ["undone"] + ["refused"] * 10)
+
+    def test_an_undo_that_failed_is_told(self):
+        for ok in (True, False, None):
+            logs.append_run(self.ctx, dict({"run": "r" + "1" * 20, "action": "close-media-lan", "outcome": "failed"},
+                                           **({} if ok is None else {"undo_ran": True, "undo_ok": ok})))
+        self.assertEqual([x["undo"] for x in self.ok(self.gate.call("history"))["lines"]], [None, "failed", None])
+
+    def test_a_change_that_could_not_be_put_back_stays_unsolved(self):
+        def ran(action, **more):
+            logs.append_run(self.ctx, dict({"run": "r" + "1" * 20, "action": action, "outcome": "done"}, **more))
+
+        def unsolved():
+            return self.ok(self.gate.call("history"))["unsolved"]
+        self.assertEqual(unsolved(), [])
+        for bad in ({"reach": "undo-failed"}, {"outcome": "failed", "undo_ran": True, "undo_ok": False}):
+            ran("close-media-lan", **bad)
+            for _ in range(12):
+                ran("restart-bluetooth")
+            ran("open-media-lan", outcome="stopped")
+            ran("open-media-lan", outcome="refused")
+            logs.append_run(self.ctx, {"run": "r" + "2" * 20, "outcome": "key-checked", "action": "check-key"})
+            self.assertEqual(unsolved(), ["close-media-lan"])
+            self.ctx.now.t += 40 * 86400                       # also in another month's file
+            ran("restart-bluetooth")
+            self.assertEqual(unsolved(), ["close-media-lan"])
+            ran("open-media-lan", reach="kept")
+            self.assertEqual(unsolved(), [])
 
     def test_ten_lines_without_ids(self):
         for i in range(12):
@@ -853,7 +919,7 @@ class HistoryTest(GateCase):
                                        "assertion": {"signature": "SECRET"}, "seen": {"login": "owner@example.com"}})
         lines = self.ok(self.gate.call("history"))["lines"]
         self.assertEqual([x["run"] for x in lines], ["r%020x" % i for i in range(2, 12)])
-        self.assertEqual(set(lines[0]), {"t", "run", "action", "title", "outcome", "reason", "reach", "label"})
+        self.assertEqual(set(lines[0]), {"t", "run", "action", "title", "outcome", "reason", "reach", "undo", "label"})
         self.assertEqual((lines[0]["label"], lines[0]["outcome"]), ("phone", "done"))
         self.assertEqual(lines[0]["title"], config.load_actions(self.ctx)[0]["self-test"].title)
         self.assertNotIn("SECRET", json.dumps(lines))

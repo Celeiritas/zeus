@@ -15,6 +15,7 @@ from .refusal import Refused
 TIMEOUT_MS = 60000
 HISTORY_LINES = 10
 HISTORY_READ = 512 * 1024      # of each month's log, from its end
+CHUNK = 64 * 1024              # a log is read backwards in pieces of this size
 LOG_READ = 256 * 1024          # of one run's log
 STEPS_MAX, STEP_CHARS = 50, 200
 WINDOW_FILE = "enrol-window.json"
@@ -226,7 +227,8 @@ class Calls:
         """The last 10 runs of root's log and the last 10 refusals, in the log's order: when, what, how it ended, which
         key by its label. No ids. Refusals are counted apart, so that they cannot push a run out of sight."""
         try:
-            titles = {a.id: a.title for a in config.load_actions(self.ctx)[0].values()}
+            actions = config.load_actions(self.ctx)[0]
+            titles = {a.id: a.title for a in actions.values()}
         except (config.ListInvalid, OSError):
             raise Refused("files") from None
         lines = []
@@ -247,8 +249,51 @@ class Calls:
             key = x.get("key") if isinstance(x.get("key"), dict) else {}
             row = {k: x.get(k) for k in ("t", "run", "action", "outcome", "reason", "reach")}
             row = {k: v if isinstance(v, str) else None for k, v in dict(row, label=key.get("label")).items()}
-            out.append(dict(row, title=titles.get(row["action"])))
-        return {"lines": out[::-1]}
+            # a failed change whose own undo failed too: the setting is not what it was
+            out.append(dict(row, title=titles.get(row["action"]), undo="failed" if x.get("undo_ok") is False else None))
+        return {"lines": out[::-1], "unsolved": self._unsolved(actions)}
+
+    def _unsolved(self, actions):
+        """The ids of the changes that could not be put back and that nothing has set right since, however long ago and however
+        many other runs followed. What sets it right: a run of the pair that ended well, or that was put back, by its own undo
+        or a later one. The order is the log's, never a clock's: that may have been set back.
+        On a full disk root writes only the result; until its line comes nobody knows its place, so a failure there is said."""
+        pairs = {frozenset((a.id, a.undo)) for a in actions.values() if a.undo is not None}
+        names = [b'"%s"' % a.encode() for p in pairs for a in p]
+        pair_of = {a: p for p in pairs for a in p}
+        pending, last, found = {}, {}, []                  # run -> action; pair -> True once the log has spoken about it
+        try:
+            for path in (self.ctx.run / "results").iterdir():
+                res = self._result(path.stem) if logs.RUN_RE.fullmatch(path.stem) and path.suffix == ".json" else None
+                if res is not None and res["undo_ok"] is False and res["action"] in pair_of:
+                    pending[path.stem] = res["action"]
+        except FileNotFoundError:
+            pass                                           # a result that went meanwhile, or no folder yet
+        except OSError:
+            raise Refused("files") from None
+        try:
+            for path in sorted((p for p in self.ctx.log.iterdir() if logs.RUN_FILE_RE.fullmatch(p.name)), key=lambda p: p.name,
+                               reverse=True):
+                for raw in _backwards(path):
+                    if len(last) == len(pairs) and not pending:
+                        break
+                    if not any(n in raw for n in names):
+                        continue
+                    x = _object(raw)
+                    if x.get("action") not in pair_of:
+                        continue
+                    if x.get("outcome") in ("done", "failed", "undone"):
+                        pending.pop(x.get("run"), None)    # the line of its end is there, so the log's order speaks for it
+                    if pair_of[x["action"]] in last:
+                        continue
+                    if x.get("reach") == "undo-failed" or x.get("undo_ok") is False:
+                        last[pair_of[x["action"]]] = True
+                        found.append(x["action"])
+                    elif x.get("undo_ok") is True or x.get("reach") == "undone" or x.get("outcome") in ("done", "undone"):
+                        last[pair_of[x["action"]]] = True
+        except OSError:
+            raise Refused("files") from None
+        return list(dict.fromkeys([*pending.values(), *found]))
 
     # --- enrol ------------------------------------------------------------------------------------------------------
     def window(self):
@@ -307,6 +352,29 @@ class Calls:
         record = dict(body, type="enrol", seen=caller.seen())
         inbox.put(self.ctx.run / "enrol", "enrol-" + os.urandom(8).hex(), record)
         return {"sent": True}
+
+
+def _object(raw):
+    try:
+        x = canon.strict_loads(raw)
+    except canon.Malformed:
+        return {}
+    return x if isinstance(x, dict) else {}
+
+
+def _backwards(path):
+    """Every whole line of a log, the last one first, read in pieces, so a long log needs no more memory than a short one."""
+    with open(path, "rb") as f:
+        at, rest = f.seek(0, os.SEEK_END), b""
+        while at > 0:
+            n = min(CHUNK, at)
+            at -= n
+            f.seek(at)
+            parts = (f.read(n) + rest).split(b"\n")
+            rest = parts[0]
+            yield from filter(None, reversed(parts[1:]))
+        if rest:
+            yield rest
 
 
 def _last_lines(path):

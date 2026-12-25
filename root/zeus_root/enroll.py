@@ -294,8 +294,9 @@ def _sitting(ctx, wanted, say):
 
 def _confirm(ctx, got, sitting, loaded, say):
     check = words.check_words(sitting, got.rows)
-    if sum(w in (got.node + " " + got.login).lower() for w in check) >= 3:       # Tailscale's words, but somebody chose the name
-        raise NoSitting("the name of that device repeats the secret words of this registration, so somebody is tampering. "
+    # Tailscale's words, but somebody chose the name; and the label goes into labels.json, which everyone can read
+    if sum(w in " ".join((got.node, got.login, got.label)).lower() for w in check) >= 3:
+        raise NoSitting("the name of that device, or the one typed on the phone, repeats the secret words of this registration, so somebody is tampering. "
                         "Stop until you know which device it is")
     where = {k.claim for k in got.keys}
     many = "%d key%s" % (len(got.keys), "" if len(got.keys) == 1 else "s")
