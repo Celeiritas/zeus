@@ -37,11 +37,15 @@ Every refusal is one run-log line with its reason and class (contract §8e) and,
 writes no result, is not answered again in this start, and leaves the entry in work/: the next start quarantines it
 as a leftover and spends its nonce then. Which refusals write an attention line is contract §8f (`_attend`).
 """
+import contextlib
 import hashlib
 import hmac
 import os
+import queue
+import select
 import signal
 import subprocess
+import threading
 import time
 from typing import NamedTuple, Optional
 
@@ -57,6 +61,7 @@ STAGE_LINE = b"ZEUS_STAGE=change"
 REACH_SCHEMA = {"type": str, "run": str, "seen": dict}
 ASSERTION_FIELDS = ("clientDataJSON", "authenticatorData", "signature")
 _OPEN = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+LOG_CHUNKS, LOG_WAIT_S = 256, 2    # at most 256 pieces of 64 KB wait for the disk; at the end 2 s, twice
 _LOG_OPEN = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 # The runner's own reasons (contract §8e): reason -> (class, attention kind or None, root's sentence for the key page).
@@ -197,19 +202,83 @@ def script_matches(ctx, entry):
     return hmac.compare_digest(h.hexdigest(), entry.sha256)
 
 
-def _staged(log_path, offset):
-    """Whether the log, from offset on, holds a line that ends in ZEUS_STAGE=change (a CR before the newline too). A
-    line that only ends in it counts too (review N5): a script that printed part of a line just before its stage line
-    still undoes a failure; reading too much as staged costs an undo, reading too little would skip one."""
-    try:
-        with open(log_path, "rb") as f:
-            f.seek(offset)
-            for line in f:
-                if line.rstrip(b"\r\n").endswith(STAGE_LINE):
-                    return True
-    except OSError:
+class _Stage:
+    """Watches a script's output for a line that ends in ZEUS_STAGE=change (a CR before the newline too; the last line may
+    lack its newline). A line that only ends in it counts too (review N5): reading too much as staged costs an undo, reading
+    too little would skip one. In memory, as it comes: a full or broken disk loses the log, never this."""
+
+    def __init__(self):
+        self.seen, self.tail = False, b""
+
+    def feed(self, data):
+        *lines, self.tail = (self.tail + data).split(b"\n")
+        self.seen = self.seen or any(x.rstrip(b"\r").endswith(STAGE_LINE) for x in lines)
+        self.tail = self.tail[-2 * len(STAGE_LINE):]
+
+    def end(self):
+        return self.seen or self.tail.rstrip(b"\r").endswith(STAGE_LINE)
+
+
+class _Log:
+    """Writes a script's output to its log in a thread of its own, so a slow disk never holds up who reads the output and
+    watches the time. At most LOG_CHUNKS pieces wait; what comes on top is lost, as is what cannot be written."""
+
+    def __init__(self, fd):
+        self.fd, self.queue = os.dup(fd), queue.Queue(LOG_CHUNKS)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        for data in iter(self.queue.get, None):
+            with contextlib.suppress(OSError):
+                while data:
+                    data = data[os.write(self.fd, data):]
+        os.close(self.fd)
+
+    def put(self, data):
+        with contextlib.suppress(queue.Full):
+            self.queue.put_nowait(data)
+
+    def end(self):
+        """Wait for what is queued, LOG_WAIT_S at most: a disk that hangs keeps the thread, not the start."""
+        with contextlib.suppress(queue.Full):
+            self.queue.put(None, timeout=LOG_WAIT_S)
+        self.thread.join(LOG_WAIT_S)
+
+
+def _follow(proc, out, log, limit_s):
+    """Drain the script's output into its log until it ends or limit_s is over (then its whole group is killed). Returns
+    (staged, timed_out). A child that lives on and keeps the pipe open is not waited for."""
+    stage, end, timed_out = _Stage(), time.monotonic() + limit_s, False
+    os.set_blocking(out, False)
+
+    def drain(until):
+        while time.monotonic() < until:
+            try:
+                data = os.read(out, 65536)
+            except BlockingIOError:
+                return False
+            if not data:
+                return True                       # every writer is gone
+            stage.feed(data)
+            log.put(data)
         return False
-    return False
+    closed = False
+    while proc.poll() is None:
+        left = end - time.monotonic()
+        if left <= 0:
+            timed_out = True
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            break
+        if closed:
+            time.sleep(min(left, 0.02))
+        else:
+            select.select([out], [], [], min(left, 0.02))
+            closed = drain(end)
+    drain(time.monotonic() + 1)
+    return stage.end(), timed_out
 
 
 def run_entry(ctx, entry, run, limit_s, log_path):
@@ -231,28 +300,27 @@ def run_entry(ctx, entry, run, limit_s, log_path):
     try:
         if os.name == "posix" and log_path != os.devnull:
             os.fchmod(fd, 0o644)
-        offset = os.fstat(fd).st_size
         t0 = time.monotonic()
+        out, into = os.pipe()
         try:
-            proc = subprocess.Popen([str(script_path(ctx, entry))], stdin=subprocess.DEVNULL, stdout=fd, stderr=fd,
-                                    cwd="/", env={"PATH": COMMAND_PATH, "ZEUS_ROOT_RUN": run}, close_fds=True,
-                                    start_new_session=True)
-        except OSError:
-            return ScriptOutcome(127, False, round(time.monotonic() - t0, 3), False, False)
-        timed_out = False
-        try:
-            code = proc.wait(timeout=limit_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+            held = getattr(ctx, "held_lock", None)       # the script keeps lib/lock as long as it lives, also without its start
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            code = proc.wait()
-        secs = round(time.monotonic() - t0, 3)
+                proc = subprocess.Popen([str(script_path(ctx, entry))], stdin=subprocess.DEVNULL, stdout=into, stderr=into,
+                                        cwd="/", env={"PATH": COMMAND_PATH, "ZEUS_ROOT_RUN": run}, close_fds=True,
+                                        start_new_session=True, pass_fds=() if held is None else (held,))
+            except OSError:
+                return ScriptOutcome(127, False, round(time.monotonic() - t0, 3), False, False)
+            finally:
+                os.close(into)
+            log = _Log(fd)
+            staged, timed_out = _follow(proc, out, log, limit_s)
+            secs = round(time.monotonic() - t0, 3)
+            log.end()
+            return ScriptOutcome(proc.returncode, staged, secs, timed_out, True)
+        finally:
+            os.close(out)
     finally:
         os.close(fd)
-    return ScriptOutcome(code, _staged(log_path, offset), secs, timed_out, True)
 
 
 def log_path(ctx, run):
@@ -306,7 +374,14 @@ def _locked_start(ctx):
     s = _Start(ctx, loaded, problem)
     for_undo = loaded if problem is None else load_or_problem(ctx, False)[0]
     if for_undo is not None:
-        s.ran = reach.due(ctx, for_undo) > 0
+        try:
+            s.ran = reach.due(ctx, for_undo) > 0
+        except (OSError, state.Broken) as e:        # something about a wait could not be read or written
+            _check_ins_only(s)
+            with contextlib.suppress(OSError, state.Broken):
+                logs.attention(ctx, "watcher-failed", "A change that waits for the phone cannot be looked after (%s), so no "
+                               "new change starts until that is repaired" % e, None)
+            raise
     if problem is not None:
         logs.attention(ctx, "file-rules", "Root's own files break the ownership or mode rules (%s); nothing runs "
                        "until they are fixed" % problem, None)
@@ -318,6 +393,15 @@ def _locked_start(ctx):
         _entry(s, path)
     _cap_line(ctx, s.over_cap)
     return 0
+
+
+def _check_ins_only(s):
+    """A start that could not settle every wait still takes the check-ins: one that comes in time counts, whatever is wrong with
+    another wait. Nothing else is taken; it waits in the inbox for a start that can. Each check-in on its own, because its
+    decision is kept (reach._keep) even when its line cannot be written."""
+    for path in take.take(s.ctx, s.ctx.run / "inbox", "run", only="reach-").paths:
+        with contextlib.suppress(OSError, state.Broken):
+            _entry(s, path, check_in=True)
 
 
 def _cap_line(ctx, count):
@@ -417,10 +501,14 @@ def _opened(s, path):
     return False
 
 
-def _entry(s, path):
-    ctx = s.ctx
-    if not _opened(s, path):
-        return
+def _entry(s, path, check_in=False):
+    """check_in: nothing but a check-in is taken here, whatever the entry's name says."""
+    ctx, no_slot = s.ctx, None
+    try:
+        if not _opened(s, path):
+            return
+    except OSError as e:                  # the cap cannot be counted on a full disk: only a check-in goes on without it
+        no_slot = e
     data = take.open_entry(ctx, path)
     if isinstance(data, take.Bad):
         take.quarantine(ctx, path, data)
@@ -430,6 +518,10 @@ def _entry(s, path):
     except Malformed:
         take.quarantine(ctx, path, None, "malformed", data=data)
         return
+    if no_slot is not None and rec["type"] != "reach":
+        raise no_slot
+    if check_in and rec["type"] != "reach":
+        return                    # it stays in work/, so the next start spends its nonce and sets it aside (leftovers)
     if rec["type"] == "reach":
         _check_in(s, rec)
     elif s.problem is not None:
@@ -657,6 +749,8 @@ def _run(s, rec, run, entry, v):
     if undo_out is not None:
         line["undo"] = {"run": undo_run_id(run), "action": entry.undo, "exit": undo_out.exit, "secs": undo_out.secs,
                         "timed_out": undo_out.timed_out}
+    if armed and undo_ok:             # noted before any line, so a start that dies or cannot write does not undo it again
+        reach.note_undone(ctx, run, undo_out)
     # the result first, as in a put-back: when the line cannot be written, it still says that the undo ran
     logs.write_result(ctx, run, state="failed", undo_ran=undo_ran, undo_ok=undo_ok,
                       sentence=sentence("failed-undone" if undo_ok else "failed-undo-failed", entry.title))

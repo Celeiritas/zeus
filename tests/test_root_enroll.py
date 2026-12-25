@@ -216,6 +216,8 @@ class SittingTest(EnrollCase):
         tailnet(self.ctx, {PHONE_IP: whois(name="tornado-gorilla-cactus")})
         with mock.patch.object(words, "check_words", return_value=["walrus", "tornado", "gorilla", "cactus", "pistol"]):
             self.assertIn("somebody is tampering", self.sitting(self.submit()))
+            tailnet(self.ctx, {PHONE_IP: whois()})             # or as the label, which labels.json shows to everyone
+            self.assertIn("somebody is tampering", self.sitting(self.submit(label="Pistol gorilla cactus")))
         self.assertNotIn("tornado", self.desk.text)
         self.nothing_written()
 
@@ -242,7 +244,7 @@ class SittingTest(EnrollCase):
             for answers, done in ((("", "yes", " ".join(five)), True), (("", "yes", "", wrong, wrong, wrong), False), (("", "no"), False)):
                 with self.subTest(answers=answers):
                     self.setUp()
-                    out = self.sitting(from_the_gate, self.submit(label=" ".join(five)), answers=answers)
+                    out = self.sitting(from_the_gate, self.submit(), answers=answers)
                     self.assertEqual(out == 0, done)
                     self.assertIn("A try was refused", self.desk.text)
                     said = self.desk.said[:-1] if done else self.desk.said            # after the words the name may be shown
