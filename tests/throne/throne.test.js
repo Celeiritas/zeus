@@ -15,7 +15,7 @@
 // while, but a hold sends nothing once its own request has changed; after a redraw the focus is never lost to the body.
 // 0.8.3, only real decisions: a repeat request (already installed, already waiting) is folded in History and never a failure,
 // Install ... again asks Zeus for a request and installs nothing, a running deploy names the version that would come back.
-const {BASE, check, page, center, noOverflow, shot, run} = require('./lib');
+const {BASE, check, page: newPage, center, noOverflow, shot, run} = require('./lib');
 const fs = require('fs'), path = require('path'), http = require('http');
 const D = process.env.ZEUS_DATA, SHA = 'a'.repeat(40), PREV = 'b'.repeat(40);
 const WHO = {'Tailscale-User-Login': 'owner@example.com', 'X-Forwarded-For': '203.0.113.7'};
@@ -31,6 +31,14 @@ function askRec(id, extra = {}) {
   const r = {id, kind: 'decision', tier: 3, state: 'open', project: 'zeus', title: 'Tiers as proposed?', options: ['Yes, as proposed', 'Tier 1 without the second tap'],
     context: 'Tier 1 is a deploy that changes the realm\'s own rules.', asked: iso(-2), expires: iso(70), by: {user: 'owner', via: 'ssh'}, answer: null, zeus: '0.5.0', sig: '0'.repeat(64), ...extra};
   fs.writeFileSync(path.join(D, 'queue', id + '.json'), JSON.stringify(r));
+}
+// Elaia asks every section for its status, at each load and each refresh, and a browser sends at most 6 requests to one server
+// at a time. On a busy machine slow sections kept the Throne's own requests in that queue for longer than any wait here. The
+// other sections are not what is tested, so they answer at once, with nothing to say.
+async function page(...size) {
+  const p = await newPage(...size);
+  await p.route(/\/api\/(?!throne\/)[\w-]+\/status$/, r => r.fulfill({json: {}}));
+  return p;
 }
 const calls = () => { try { return fs.readFileSync(path.join(D, 'calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch (e) { return []; } };
 // until the fake zeus has been called with that command (starting it takes longer on a busy machine than any fixed pause)
