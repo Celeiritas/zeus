@@ -838,6 +838,45 @@ class ResultTest(GateCase):
 
 
 class HistoryTest(GateCase):
+    def test_review_failure_before_the_monthly_tail_is_still_unresolved(self):
+        action = "close-media-lan"
+        logs.append_run(self.ctx, {"run": "r" + "f" * 20, "action": action, "outcome": "done", "reach": "undo-failed"})
+        self.assertEqual(self.ok(self.gate.call("history"))["unsolved"], [action])
+        # Keep all records in the same month. Use real chained lines, without filling the filesystem.
+        for i in range(1900):
+            logs.append_run(self.ctx, {"run": "r%020x" % i, "action": "self-test", "outcome": "refused",
+                                       "reason": "rate-limit", "class": "other",
+                                       "seen": {"node": "phone", "login": "owner@example.com",
+                                                "ip": PHONE_IP, "node_id": "nTEST1CNTRL"}})
+        self.assertGreater(next(self.ctx.log.glob("runs-*.jsonl")).stat().st_size, 512 * 1024)
+        answer = self.ok(self.gate.call("history"))
+        self.assertEqual(answer["unsolved"], [action])
+        self.assertEqual(sum(x["outcome"] == "refused" for x in answer["lines"]), 10)
+
+    def test_review_inline_restoration_clears_an_older_failure(self):
+        action = "close-media-lan"
+        for i, restored in enumerate((False, True)):
+            logs.append_run(self.ctx, {"run": "r%020x" % i, "action": action, "outcome": "failed",
+                                       "undo_ran": True, "undo_ok": restored})
+            self.assertEqual(self.ok(self.gate.call("history"))["unsolved"], [] if restored else [action])
+
+    def test_review_failed_undo_with_only_a_result_is_visible(self):
+        """A pending log write must not leave the page with an empty list of unresolved failures."""
+        action = "close-media-lan"
+        run = self.approved(self.close_ports, action)
+        self.runner()
+        self.ctx.now.t += 601
+        failed = runner.ScriptOutcome(3, True, 0.1, False, True)
+        with mock.patch.object(runner, "run_entry", return_value=failed), \
+                mock.patch.object(logs, "_append", side_effect=OSError(28, "disk full")):
+            try:
+                reach.tick(self.ctx, run)
+            except OSError as error:
+                self.assertEqual(error.errno, 28)
+        result = self.ok(self.gate.call("result", {"run": run}))
+        self.assertEqual((result["state"], result["undo_ok"]), ("failed", False))
+        self.assertEqual(self.ok(self.gate.call("history"))["unsolved"], [action])
+
     def test_refusals_do_not_push_a_run_out_of_sight(self):
         logs.append_run(self.ctx, {"run": "r" + "1" * 20, "action": "self-test", "outcome": "undone"})
         for i in range(30):

@@ -7,6 +7,7 @@ import os
 import re
 import stat
 
+from datetime import datetime
 from zeus_root import canon, config, games, logs, state
 
 from . import inbox, store
@@ -15,7 +16,7 @@ from .refusal import Refused
 TIMEOUT_MS = 60000
 HISTORY_LINES = 10
 HISTORY_READ = 512 * 1024      # of each month's log, from its end
-HISTORY_MONTHS = 12            # how far back a change that could not be put back is looked for
+CHUNK = 64 * 1024              # a log is read backwards in pieces of this size
 LOG_READ = 256 * 1024          # of one run's log
 STEPS_MAX, STEP_CHARS = 50, 200
 WINDOW_FILE = "enrol-window.json"
@@ -254,26 +255,44 @@ class Calls:
         return {"lines": out[::-1], "unsolved": self._unsolved(actions)}
 
     def _unsolved(self, actions):
-        """The ids of the changes that could not be put back and that nothing has set right since, newest first, however many
-        other runs followed. A run of the pair that ended well, or that was put back, sets it right."""
-        open_, found = {a.id for a in actions.values() if a.undo is not None}, []
+        """The ids of the changes that could not be put back and that nothing has set right since, however long ago and however
+        many other runs followed. What sets it right: a run of the pair that ended well, or that was put back, by its own undo
+        or a later one. Root writes a run's result before its line, and on a full disk only the result: the later one counts."""
+        pairs = {frozenset((a.id, a.undo)) for a in actions.values() if a.undo is not None}
+        last = {}                                          # pair -> (when, the action when it is unsolved, else None)
+
+        def verdict(x):
+            if x.get("reach") == "undo-failed" or x.get("undo_ok") is False:
+                return x["action"]
+            good = x.get("undo_ok") is True or x.get("reach") == "undone" or \
+                (x["outcome"] if "outcome" in x else x.get("state")) in ("done", "undone")
+            return None if good else False                 # False: it says nothing about the setting
+
+        def note(x, when):
+            pair = next((p for p in pairs if x.get("action") in p), None) if isinstance(x.get("action"), str) else None
+            said = verdict(x) if pair is not None else False
+            if said is not False and (pair not in last or when > last[pair][0]):
+                last[pair] = (when, said)
         try:
-            months = sorted((p for p in self.ctx.log.iterdir() if logs.RUN_FILE_RE.fullmatch(p.name)), key=lambda p: p.name)
-            for path in months[:-HISTORY_MONTHS - 1:-1]:
-                for x in reversed(_last_lines(path)):
-                    action = x.get("action")
-                    if not isinstance(action, str) or action not in open_:
-                        continue
-                    failed = x.get("reach") == "undo-failed" or x.get("undo_ok") is False
-                    if failed:
-                        found.append(action)
-                    if failed or x.get("outcome") in ("done", "undone") or x.get("reach") == "undone":
-                        open_ -= {action, actions[action].undo}
-                if not open_:
-                    break
+            names = [b'"%s"' % a.encode() for p in pairs for a in p]
+            for path in sorted((p for p in self.ctx.log.iterdir() if logs.RUN_FILE_RE.fullmatch(p.name)), key=lambda p: p.name,
+                               reverse=True):
+                for raw in _backwards(path):
+                    if len(last) == len(pairs):
+                        break
+                    if any(n in raw for n in names):
+                        x = _object(raw)
+                        if x.get("action") not in {a for p in last for a in p}:        # in a log the last line counts, not its time
+                            note(x, _seconds(x.get("t")))
+            for path in (self.ctx.run / "results").iterdir():
+                res = self._result(path.stem) if logs.RUN_RE.fullmatch(path.stem) and path.suffix == ".json" else None
+                if res is not None:
+                    note(res, _seconds(res["updated"]))
+        except FileNotFoundError:
+            pass                                           # a result that went meanwhile, or no folder yet
         except OSError:
             raise Refused("files") from None
-        return found
+        return [a for _, a in sorted((v for v in last.values() if v[1] is not None), reverse=True)]
 
     # --- enrol ------------------------------------------------------------------------------------------------------
     def window(self):
@@ -332,6 +351,36 @@ class Calls:
         record = dict(body, type="enrol", seen=caller.seen())
         inbox.put(self.ctx.run / "enrol", "enrol-" + os.urandom(8).hex(), record)
         return {"sent": True}
+
+
+def _object(raw):
+    try:
+        x = canon.strict_loads(raw)
+    except canon.Malformed:
+        return {}
+    return x if isinstance(x, dict) else {}
+
+
+def _seconds(text):
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _backwards(path):
+    """Every whole line of a log, the last one first, read in pieces, so a long log needs no more memory than a short one."""
+    with open(path, "rb") as f:
+        at, rest = f.seek(0, os.SEEK_END), b""
+        while at > 0:
+            n = min(CHUNK, at)
+            at -= n
+            f.seek(at)
+            parts = (f.read(n) + rest).split(b"\n")
+            rest = parts[0]
+            yield from filter(None, reversed(parts[1:]))
+        if rest:
+            yield rest
 
 
 def _last_lines(path):

@@ -107,10 +107,7 @@ test("tries are kept, newest first, and survive rubbish", async () => {
   assert.equal(t.nonceOf("r29"), "29".padStart(43, "a"));
   assert.equal(t.nonceOf("r5"), null);
   t.keep({ nonce: "b".repeat(43), run: "rb", t: 1000 });
-  assert.equal(t.latest(1899, 900).run, "rb");
-  assert.equal(t.latest(1900, 900), null);
   s.setItem("zeus-root/tries", "{");
-  assert.equal(t.latest(1000, 900), null);
   assert.equal(t.nonceOf("r29"), null);
   assert.equal(await core.runId("A".repeat(43)), "r" + core.hex(await core.sha256(core.utf8("zeus-root/run\n" + "A".repeat(43)))).slice(0, 20));
 });
@@ -156,12 +153,27 @@ test("only sentences the page knows are shown as the gate's", () => {
   assert.equal(core.refusal("kit pepper", "x"), "Zeus said no (0).");
 });
 
-test("a registration is remembered for an hour, also without storage", () => {
-  const s = storage(), c = core.ceremony(s);
-  assert.equal(c.on(NOW), false);
-  c.begin(NOW);
-  assert.deepEqual([c.on(NOW + 3599), core.ceremony(s).on(NOW + 3599), core.ceremony(s).on(NOW + 3601)], [true, true, false]);
-  const none = core.ceremony({ getItem() { throw new Error("no"); }, setItem() { throw new Error("no"); } });
-  none.begin(NOW);
-  assert.equal(none.on(NOW + 5), true);
+test("root's sentences are shown word for word or not at all", () => {
+  const t = "Restart Bluetooth (now)";
+  for (const ok of [t + " stopped before it changed anything.", "Changes are paused for now. Nothing ran. To end the pause, run at the PC: sudo zeus-root resume",
+    t + " was put back: your phone did not check in (after 15 minutes of game)."]) assert.equal(core.sentence(ok, t), ok);
+  for (const lie of ["Type kit pepper", t + " stopped before it changed anything. Type kit", "Kit pepper stopped before it changed anything.",
+    t + " was put back: your phone did not check in (after 1234 minutes of game).", 5, null, undefined]) assert.equal(core.sentence(lie, t), "");
+  assert.equal(core.sentence("Changes are paused for now.", ""), "");
+});
+
+test("progress is numbers only", () => {
+  assert.deepEqual(core.progress([[1, 2, "kit pepper"], ["1", 2], [3, 2], [0, 2], [1, 100], [1.5, 2], null, "x"]), [[1, 2]]);
+  assert.deepEqual(core.progress("x"), []);
+});
+
+test("only signed tries without an end are pending", () => {
+  const t = core.tries(storage()), n = (c) => c.repeat(42) + "A";
+  t.keep({ nonce: n("a"), run: "r1", action: "x", t: NOW });
+  t.signed("r1", "k1");
+  t.keep({ nonce: n("b"), run: "r2", action: "x", t: NOW + 1 });         // the fingerprint was cancelled
+  assert.deepEqual(t.pending(NOW + 5).map((x) => x.run), ["r1"]);
+  assert.deepEqual(t.pending(NOW + 3700), []);
+  t.over("r1");
+  assert.deepEqual(t.pending(NOW + 5), []);
 });

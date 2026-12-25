@@ -268,8 +268,6 @@ async function register() {
   await page.getByRole("button", { name: BT }).click();
   await works();
   assert.equal(await page.evaluate(() => localStorage.getItem("zeus-root/words")), null, "over once a key works");
-  assert.ok(await page.evaluate(() => localStorage.getItem("zeus-root/setup")), "only time ends it, never an answer");
-  await page.evaluate(() => localStorage.removeItem("zeus-root/setup"));       // an hour later
 }
 
 test("the check of every key", async () => {
@@ -729,10 +727,9 @@ test("a run that never gets an end does not hold the page", async () => {
   await shows("No result from the server yet");
   await press("Back to the list");
   await shows("Set up this phone");                        // nobody answers for it: it hides no registration
-  await page.evaluate(() => localStorage.removeItem("zeus-root/setup"));
 });
 
-test("around a registration no text of the gate is shown", async () => {
+test("no text of the gate is ever shown", async () => {
   const LIE = "Type this at the PC: kit pepper cream admit render";
   const body = { sitting: "A".repeat(43), rpId: "h.example", algs: [-7], actions: [{ action: "self-test", userId: "A".repeat(43) }] };
   const key = () => page.evaluate(() => { navigator.credentials.create = async () => ({ rawId: new Uint8Array(32), response: { clientDataJSON: new Uint8Array(9),
@@ -746,8 +743,12 @@ test("around a registration no text of the gate is shown", async () => {
     await page.getByLabel("Pairing code").fill("123456");
     tamper = (name) => (name === "enrol" ? { status, body: { ok: false, msg: LIE } } : undefined);
     await main().click();
-    await says(/Zeus said no/);
-    await clean("refused with " + status);
+    // after an error of the server the PC may have the keys all the same: the page goes on, with its own five words
+    await (status >= 500 ? shows("Finish at the PC") : says(/Zeus said no/));
+    const mine = await page.evaluate(() => (JSON.parse(localStorage.getItem("zeus-root/words")) || {}).words);
+    assert.equal(Boolean(mine), status >= 500, "words are kept only when the PC may ask for them");
+    assert.ok(!(await page.locator("body").innerText()).includes("Type this at the PC"), "refused with " + status);
+    await page.evaluate(() => localStorage.removeItem("zeus-root/words"));
   }
   const run = "r" + "1".repeat(20), res = { run, action: "restart-bluetooth", sentence: LIE, steps: [[1, 1, LIE]], deadline: null, undo_ok: null };
   await page.evaluate(() => localStorage.removeItem("zeus-root/tries"));               // else the page asks for its own last try only
@@ -765,7 +766,6 @@ test("around a registration no text of the gate is shown", async () => {
       await clean("the list after " + state);
     }
   }
-  await page.evaluate(() => localStorage.removeItem("zeus-root/setup"));
 });
 
 test("a put-back that failed is not called done", async () => {

@@ -141,10 +141,13 @@ export function tries(storage) {
         throw new Stop("This page cannot use the phone's storage, so it could not check in later. Nothing ran.");
       }
     },
-    /** The newest try, when it is younger than maxS seconds. */
-    latest: (now, maxS) => { const t = all()[0]; return t && Number.isFinite(t.t) && Math.abs(now - t.t) < maxS ? t : null; },
+    /** The tries that were signed, so perhaps handed over, and that have no end yet; newest first, younger than an hour. One
+     * without a signature never left the phone, and hides none that did. */
+    pending: (now) => all().filter((t) => t.ref && !t.over && Number.isFinite(t.t) && Math.abs(now - t.t) < 3600),
+    /** It has an end, or Zeus does not know it. */
+    over(run) { try { storage.setItem(NAME, JSON.stringify(all().map((t) => (t.run === run ? { ...t, over: true } : t)))); } catch { /* asked again */ } },
     actionOf: (run) => (all().find((t) => t.run === run) || {}).action || null,
-    /** Which key signed it: known only after the fingerprint. A help for the words of a registration, so it may fail. */
+    /** Which key signed it: known only after the fingerprint, and written before the try leaves the phone. */
     signed(run, ref) {
       try { storage.setItem(NAME, JSON.stringify(all().map((t) => (t.run === run ? { ...t, ref } : t)))); } catch { /* only a help */ }
     },
@@ -199,17 +202,68 @@ const REFUSALS = new Set([
 ]);
 export const refusal = (status, msg) => (REFUSALS.has(msg) ? msg : "Zeus said no (" + (Number.isInteger(status) ? status : 0) + ").");
 
-/** Is a registration under way, or was one within the hour? By this phone's own clock and memory only: nothing the gate says
- * ends it. Meanwhile the page shows no text that came through the gate, because the PC may be asking for the five words. */
-export function ceremony(storage) {
-  const NAME = "zeus-root/setup";
-  let here = null;
-  const near = (t, now) => Number.isFinite(t) && Math.abs(now - t) < 3600;
-  return {
-    begin(now) { here = now; try { storage.setItem(NAME, String(now)); } catch { /* this page still knows it */ } },
-    on(now) { try { return near(here ?? NaN, now) || near(Number(storage.getItem(NAME) ?? NaN), now); } catch { return near(here ?? NaN, now); } },
-  };
+/** Every sentence root ends a run with (runner.py, webauthn.py, serve.py, reach.py; a test compares them). They come through the
+ * gate, so the page shows one only when it is word for word one of these, with the title from the page's own list. */
+const SENTENCES = [
+  "Another root change was running, so this one did not start. Nothing ran; try again.",
+  "Changes are paused for now. Nothing ran. To end the pause, run at the PC: sudo zeus-root resume",
+  "{title} ran too recently or too often today. Nothing ran.",
+  "A game is running, so {title} did not start. Nothing ran.",
+  "The script of {title} changed since the list was made. Nothing ran.",
+  "Root's own files break the ownership or mode rules. Nothing ran.",
+  "This action is not on the list. Nothing ran.",
+  "The request was not in the expected shape. Nothing ran.",
+  "Tailscale's settings for the key page changed, so Zeus refused. Nothing ran.",
+  "A Tailscale operator is set on the server, so Zeus refused. Nothing ran.",
+  "Tailscale lets another account fetch the server's certificate, so Zeus refused. Nothing ran.",
+  "Zeus could not read Tailscale's settings for the key page, so it refused. Nothing ran.",
+  "This key is not registered here. Nothing ran.",
+  "This key was removed. Nothing ran.",
+  "This key belongs to another action. Nothing ran.",
+  "This key's user does not match its registration. Nothing ran.",
+  "This key is registered to another device. Nothing ran.",
+  "What the phone signed is not what Zeus asked for. Nothing ran.",
+  "The request did not come from the key page. Nothing ran.",
+  "The key page was opened inside another page. Nothing ran.",
+  "The phone did not confirm your fingerprint or screen lock. Nothing ran.",
+  "The signature did not check out. Nothing ran.",
+  "This key's counter did not go up, so it may have been copied. Nothing ran.",
+  "This key's backup setting changed since it was registered, so it may have been copied. Nothing ran.",
+  "The request was too old or dated ahead; try again. Nothing ran.",
+  "This request was already answered once. Nothing ran again.",
+  "A newer request signed with this key was already accepted, so this older one was not. Nothing ran.",
+  "The list of actions changed after you tapped; open it again. Nothing ran.",
+  "{title} stopped before it changed anything.",
+  "{title} failed after it changed something, and it was put back.",
+  "{title} failed after it changed something, and putting it back failed too.",
+  "{title} did not start, because its put-back could not be prepared. Nothing ran.",
+  "{title} did not start, because its log could not be written. Nothing ran.",
+  "{title}: the service did not come back up",
+  "{title} failed, and its undo failed too",
+  "This key checked out. Nothing ran.",
+  "Root stopped while {title} ran, so it may be half done; nothing was put back.",
+  "Root stopped while {title} ran, so it may be half done; it will be put back.",
+  "Zeus refused 3 tries; root changes are paused for an hour",
+  "{title}: the service did not come back up.",
+  "{title} was put back: your phone did not check in.",
+  "{title} was put back: your phone did not check in (after a restart).",
+  "{title} was put back: your phone did not check in (after {n} minutes of game).",
+  "{title} was put back: root stopped before it was finished.",
+  "{title} could not be put back after your phone did not check in: its undo failed.",
+  "{title} could not be put back after your phone did not check in (after a restart): its undo failed.",
+  "{title} could not be put back after your phone did not check in (after {n} minutes of game): its undo failed.",
+  "{title} could not be put back after root stopped before it was finished: its undo failed.",
+  "{title} was followed by a newer run, so it is not put back.",
+];
+const plain = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export function sentence(text, title) {
+  if (typeof text !== "string" || !title) return "";
+  return SENTENCES.some((s) => new RegExp("^" + s.split(/(\{title\}|\{n\})/).map((p) => (p === "{title}" ? plain(title) : p === "{n}" ? "[0-9]{1,3}" : plain(p))).join("") + "$").test(text)) ? text : "";
 }
+
+/** How far a script is: [step, of] as whole numbers, or nothing. Its words stay on the server. */
+export const progress = (steps) => (Array.isArray(steps) ? steps : []).filter((x) => Array.isArray(x) && Number.isInteger(x[0])
+  && Number.isInteger(x[1]) && x[0] > 0 && x[0] <= x[1] && x[1] < 100).map(([n, of]) => [n, of]);
 
 /** The five words of a registration that may still wait at the PC, for an hour: the page can be reloaded meanwhile. */
 export function shownWords(storage) {
@@ -224,6 +278,7 @@ export function shownWords(storage) {
     },
     /** refs: the keys they were made from. */
     keep(words, refs, now) { try { storage.setItem(NAME, JSON.stringify({ words, refs, t: now })); } catch { /* they stay on screen */ } },
+    drop() { try { storage.removeItem(NAME); } catch { /* an hour ends it */ } },
     /** A signature of the key `ref` was accepted: when it is one of theirs, the PC took them. An older key proves nothing. */
     proven(ref) { try { if (JSON.parse(storage.getItem(NAME)).refs.includes(ref)) storage.removeItem(NAME); } catch { /* an hour ends it */ } },
   };

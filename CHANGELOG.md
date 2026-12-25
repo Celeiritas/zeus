@@ -4,7 +4,7 @@
 The key page (Z4), what the owner sees on the phone. Still nothing is installed and nothing runs on a server.
 - **`root/page/`**: the list with the last runs, the question before the fingerprint, the run and its check-in, put back, refused, a server that does not answer, the check of every key, and the first registration. `docs/key-page/` has pictures.
 - **It signs only what it asked for itself.** The gate's answer is checked against the page's own list, address and clock, and against the last try this phone signed. The button works only after its words were on screen for a second.
-- **Around a registration it shows no text that came through the gate**, and at any time only refusals it knows itself: a gate that was taken over could else write "type these words at the PC". A change that could not be put back stays on the list until its pair is set right, however many runs follow.
+- **It shows no text that came through the gate** unless it knows it word for word: a gate that was taken over could else write "type these words at the PC". Of a script's steps it shows only the numbers. A change that could not be put back stays on the list until its pair is set right, however many runs follow.
 - **It stays with a run until its end**: a busy gate, a lost answer or a line that is cut is said, and the check-in goes on. A run that waits comes before the list and before a registration.
 - **`tests/page/run.sh`** drives the main screens in Chromium with a virtual fingerprint reader, against the real gate, runner and scripts.
 
