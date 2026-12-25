@@ -41,6 +41,7 @@ import contextlib
 import hashlib
 import hmac
 import os
+import select
 import signal
 import subprocess
 import time
@@ -198,20 +199,59 @@ def script_matches(ctx, entry):
     return hmac.compare_digest(h.hexdigest(), entry.sha256)
 
 
-def _staged(log_path, offset):
-    """Whether the log, from offset on, holds a line that ends in ZEUS_STAGE=change (a CR before the newline too). A
-    line that only ends in it counts too (review N5): a script that printed part of a line just before its stage line
-    still undoes a failure; reading too much as staged costs an undo, reading too little would skip one. For the same
-    reason a log that cannot be read counts as staged."""
-    try:
-        with open(log_path, "rb") as f:
-            f.seek(offset)
-            for line in f:
-                if line.rstrip(b"\r\n").endswith(STAGE_LINE):
-                    return True
-    except OSError:
-        return True
-    return False
+class _Stage:
+    """Watches a script's output for a line that ends in ZEUS_STAGE=change (a CR before the newline too; the last line may
+    lack its newline). A line that only ends in it counts too (review N5): reading too much as staged costs an undo, reading
+    too little would skip one. In memory, as it comes: a full or broken disk loses the log, never this."""
+
+    def __init__(self):
+        self.seen, self.tail = False, b""
+
+    def feed(self, data):
+        *lines, self.tail = (self.tail + data).split(b"\n")
+        self.seen = self.seen or any(x.rstrip(b"\r").endswith(STAGE_LINE) for x in lines)
+        self.tail = self.tail[-2 * len(STAGE_LINE):]
+
+    def end(self):
+        return self.seen or self.tail.rstrip(b"\r").endswith(STAGE_LINE)
+
+
+def _follow(proc, out, log, limit_s):
+    """Drain the script's output into its log until it ends or limit_s is over (then its whole group is killed). Returns
+    (staged, timed_out). What cannot be written is lost; the script never waits for the disk. A child that lives on and
+    keeps the pipe open is not waited for."""
+    stage, end, timed_out = _Stage(), time.monotonic() + limit_s, False
+    os.set_blocking(out, False)
+
+    def drain(until):
+        while time.monotonic() < until:
+            try:
+                data = os.read(out, 65536)
+            except BlockingIOError:
+                return False
+            if not data:
+                return True                       # every writer is gone
+            stage.feed(data)
+            with contextlib.suppress(OSError):
+                while data:
+                    data = data[os.write(log, data):]
+        return False
+    closed = False
+    while proc.poll() is None:
+        left = end - time.monotonic()
+        if left <= 0:
+            timed_out = True
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            break
+        if closed:
+            time.sleep(min(left, 0.02))
+        else:
+            select.select([out], [], [], min(left, 0.02))
+            closed = drain(end)
+    drain(time.monotonic() + 1)
+    return stage.end(), timed_out
 
 
 def run_entry(ctx, entry, run, limit_s, log_path):
@@ -233,34 +273,24 @@ def run_entry(ctx, entry, run, limit_s, log_path):
     try:
         if os.name == "posix" and log_path != os.devnull:
             os.fchmod(fd, 0o644)
-        offset = os.fstat(fd).st_size
         t0 = time.monotonic()
+        out, into = os.pipe()
         try:
-            proc = subprocess.Popen([str(script_path(ctx, entry))], stdin=subprocess.DEVNULL, stdout=fd, stderr=fd,
-                                    cwd="/", env={"PATH": COMMAND_PATH, "ZEUS_ROOT_RUN": run}, close_fds=True,
-                                    start_new_session=True)
-        except OSError:
-            return ScriptOutcome(127, False, round(time.monotonic() - t0, 3), False, False)
-        timed_out = False
-        try:
-            code = proc.wait(timeout=limit_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+            held = getattr(ctx, "held_lock", None)       # the script keeps lib/lock as long as it lives, also without its start
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            code = proc.wait()
-        secs = round(time.monotonic() - t0, 3)
-        lost = False                  # a script that failed on a full disk may have lost its stage line too
-        if code != 0 or timed_out:
-            try:
-                os.write(fd, b"\n")
+                proc = subprocess.Popen([str(script_path(ctx, entry))], stdin=subprocess.DEVNULL, stdout=into, stderr=into,
+                                        cwd="/", env={"PATH": COMMAND_PATH, "ZEUS_ROOT_RUN": run}, close_fds=True,
+                                        start_new_session=True, pass_fds=() if held is None else (held,))
             except OSError:
-                lost = True
+                return ScriptOutcome(127, False, round(time.monotonic() - t0, 3), False, False)
+            finally:
+                os.close(into)
+            staged, timed_out = _follow(proc, out, fd, limit_s)
+            return ScriptOutcome(proc.returncode, staged, round(time.monotonic() - t0, 3), timed_out, True)
+        finally:
+            os.close(out)
     finally:
         os.close(fd)
-    return ScriptOutcome(code, lost or _staged(log_path, offset), secs, timed_out, True)
 
 
 def log_path(ctx, run):

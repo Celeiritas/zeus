@@ -475,12 +475,18 @@ def _flock(ctx, name, why, busy=Busy, wait_s=None):
 
 @contextlib.contextmanager
 def lock(ctx):
-    """Hold lib/lock (flock) for one start or one command; wait at most ctx.lock_wait_s, then raise Busy."""
+    """Hold lib/lock (flock) for one start or one command; wait at most ctx.lock_wait_s, then raise Busy. A script that runs
+    meanwhile gets the same handle (ctx.held_lock), so when this process dies the lock stays taken until the script is dead
+    too. It is released by name here, so a child that a finished script left behind does not keep it."""
+    import fcntl
     fd = _flock(ctx, "lock", "another start holds the lock")
+    ctx.held_lock = fd
     try:
         yield
     finally:
-        os.close(fd)   # closing the handle releases the lock
+        ctx.held_lock = None
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 @contextlib.contextmanager
