@@ -136,7 +136,7 @@ class RequestTest(GateCase):
     def test_the_good_request(self):
         for path in ("/history", "/api/history"):
             status, headers, body = self.gate.request(path, {})
-            self.assertEqual((status, json.loads(body)), (200, {"lines": []}))
+            self.assertEqual((status, json.loads(body)), (200, {"lines": [], "unsolved": []}))
         self.assertEqual(sorted(headers), sorted([
             ("Content-Type", "application/json"), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
             ("Content-Length", str(len(body))), ("Connection", "close")]))
@@ -277,7 +277,7 @@ class RequestTest(GateCase):
     def test_bytes_after_the_body_are_not_a_second_request(self):
         one = "\r\n".join(["POST /history HTTP/1.1"] + ["%s: %s" % kv for kv in self.gate.headers(b"{}")]).encode()
         status, _, body = self.gate.raw((one + b"\r\n\r\n{}") * 2)
-        self.assertEqual((status, body), (200, b'{"lines":[]}'))
+        self.assertEqual((status, body), (200, b'{"lines":[],"unsolved":[]}'))
 
     def test_the_order_of_the_rules(self):
         """A request that breaks every rule is told the first; each repair shows the next (design: 'in this order')."""
@@ -850,6 +850,27 @@ class HistoryTest(GateCase):
             logs.append_run(self.ctx, dict({"run": "r" + "1" * 20, "action": "close-media-lan", "outcome": "failed"},
                                            **({} if ok is None else {"undo_ran": True, "undo_ok": ok})))
         self.assertEqual([x["undo"] for x in self.ok(self.gate.call("history"))["lines"]], [None, "failed", None])
+
+    def test_a_change_that_could_not_be_put_back_stays_unsolved(self):
+        def ran(action, **more):
+            logs.append_run(self.ctx, dict({"run": "r" + "1" * 20, "action": action, "outcome": "done"}, **more))
+
+        def unsolved():
+            return self.ok(self.gate.call("history"))["unsolved"]
+        self.assertEqual(unsolved(), [])
+        for bad in ({"reach": "undo-failed"}, {"outcome": "failed", "undo_ran": True, "undo_ok": False}):
+            ran("close-media-lan", **bad)
+            for _ in range(12):
+                ran("restart-bluetooth")
+            ran("open-media-lan", outcome="stopped")
+            ran("open-media-lan", outcome="refused")
+            logs.append_run(self.ctx, {"run": "r" + "2" * 20, "outcome": "key-checked", "action": "check-key"})
+            self.assertEqual(unsolved(), ["close-media-lan"])
+            self.ctx.now.t += 40 * 86400                       # also in another month's file
+            ran("restart-bluetooth")
+            self.assertEqual(unsolved(), ["close-media-lan"])
+            ran("open-media-lan", reach="kept")
+            self.assertEqual(unsolved(), [])
 
     def test_ten_lines_without_ids(self):
         for i in range(12):

@@ -15,6 +15,7 @@ from .refusal import Refused
 TIMEOUT_MS = 60000
 HISTORY_LINES = 10
 HISTORY_READ = 512 * 1024      # of each month's log, from its end
+HISTORY_MONTHS = 12            # how far back a change that could not be put back is looked for
 LOG_READ = 256 * 1024          # of one run's log
 STEPS_MAX, STEP_CHARS = 50, 200
 WINDOW_FILE = "enrol-window.json"
@@ -226,7 +227,8 @@ class Calls:
         """The last 10 runs of root's log and the last 10 refusals, in the log's order: when, what, how it ended, which
         key by its label. No ids. Refusals are counted apart, so that they cannot push a run out of sight."""
         try:
-            titles = {a.id: a.title for a in config.load_actions(self.ctx)[0].values()}
+            actions = config.load_actions(self.ctx)[0]
+            titles = {a.id: a.title for a in actions.values()}
         except (config.ListInvalid, OSError):
             raise Refused("files") from None
         lines = []
@@ -249,7 +251,29 @@ class Calls:
             row = {k: v if isinstance(v, str) else None for k, v in dict(row, label=key.get("label")).items()}
             # a failed change whose own undo failed too: the setting is not what it was
             out.append(dict(row, title=titles.get(row["action"]), undo="failed" if x.get("undo_ok") is False else None))
-        return {"lines": out[::-1]}
+        return {"lines": out[::-1], "unsolved": self._unsolved(actions)}
+
+    def _unsolved(self, actions):
+        """The ids of the changes that could not be put back and that nothing has set right since, newest first, however many
+        other runs followed. A run of the pair that ended well, or that was put back, sets it right."""
+        open_, found = {a.id for a in actions.values() if a.undo is not None}, []
+        try:
+            months = sorted((p for p in self.ctx.log.iterdir() if logs.RUN_FILE_RE.fullmatch(p.name)), key=lambda p: p.name)
+            for path in months[:-HISTORY_MONTHS - 1:-1]:
+                for x in reversed(_last_lines(path)):
+                    action = x.get("action")
+                    if not isinstance(action, str) or action not in open_:
+                        continue
+                    failed = x.get("reach") == "undo-failed" or x.get("undo_ok") is False
+                    if failed:
+                        found.append(action)
+                    if failed or x.get("outcome") in ("done", "undone") or x.get("reach") == "undone":
+                        open_ -= {action, actions[action].undo}
+                if not open_:
+                    break
+        except OSError:
+            raise Refused("files") from None
+        return found
 
     # --- enrol ------------------------------------------------------------------------------------------------------
     def window(self):

@@ -148,17 +148,20 @@ test("the five words stay for an hour, and rubbish is none", () => {
   }
 });
 
-test("a change that could not be put back stays said until its pair is set right", () => {
-  const undoOf = (id) => ({ close: "open", open: "close" })[id] || null;
-  const bad = { action: "close", outcome: "done", reach: "undo-failed" }, find = (...lines) => core.notPutBack(lines, undoOf);
-  assert.equal(find(bad), bad);
-  assert.equal(find(bad, { action: "check-key", outcome: "key-checked" }, { action: "bt", outcome: "done" }, { action: "close", outcome: "refused" },
-    { action: "open", outcome: "stopped" }, { action: "open", outcome: "failed" }), bad);
-  for (const good of [{ action: "open", outcome: "done", reach: "kept" }, { action: "close", outcome: "done", reach: "kept" }, { action: "close", outcome: "failed", reach: "undone" }]) {
-    assert.equal(find(bad, good), null);
-    assert.equal(find(good, bad), bad);
+test("only sentences the page knows are shown as the gate's", () => {
+  assert.equal(core.refusal(409, "No registration is open. Start at the PC."), "No registration is open. Start at the PC.");
+  for (const lie of ["At the PC type: kit pepper cream admit render", "No registration is open. Start at the PC. Type kit", 5, null]) {
+    assert.equal(core.refusal(409, lie), "Zeus said no (409).");
   }
-  const both = { action: "close", outcome: "failed", undo: "failed" };
-  assert.equal(find(both), both);
-  assert.equal(find(), null);
+  assert.equal(core.refusal("kit pepper", "x"), "Zeus said no (0).");
+});
+
+test("a registration is remembered for an hour, also without storage", () => {
+  const s = storage(), c = core.ceremony(s);
+  assert.equal(c.on(NOW), false);
+  c.begin(NOW);
+  assert.deepEqual([c.on(NOW + 3599), core.ceremony(s).on(NOW + 3599), core.ceremony(s).on(NOW + 3601)], [true, true, false]);
+  const none = core.ceremony({ getItem() { throw new Error("no"); }, setItem() { throw new Error("no"); } });
+  none.begin(NOW);
+  assert.equal(none.on(NOW + 5), true);
 });

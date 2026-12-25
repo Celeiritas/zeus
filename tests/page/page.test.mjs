@@ -268,6 +268,8 @@ async function register() {
   await page.getByRole("button", { name: BT }).click();
   await works();
   assert.equal(await page.evaluate(() => localStorage.getItem("zeus-root/words")), null, "over once a key works");
+  assert.ok(await page.evaluate(() => localStorage.getItem("zeus-root/setup")), "only time ends it, never an answer");
+  await page.evaluate(() => localStorage.removeItem("zeus-root/setup"));       // an hour later
 }
 
 test("the check of every key", async () => {
@@ -712,17 +714,58 @@ test("a run that never gets an end does not hold the page", async () => {
   await page.evaluate(() => { const real = performance.now.bind(performance); performance.now = () => real() + 41000; });
   await shows("No result from the server yet");
   const window_ = { sitting: "A".repeat(43), rpId: "h.example", algs: [-7], actions: [{ action: "self-test", userId: "A".repeat(43) }] };
-  const stuck = tamper;
-  tamper = (name, data) => (name === "enrol" ? { status: 200, body: window_ } : stuck(name, data));
+  const stuck = tamper, withWindow = (name, data) => (name === "enrol" ? { status: 200, body: window_ } : stuck(name, data));
+  tamper = withWindow;                                     // it runs: it stays first, also while a registration is open
   await press("Back to the list");
-  await shows("Set up this phone");                        // an open registration is not hidden behind it
-  tamper = stuck;
+  await shows("Zeus");
+  assert.match(await text(), /may still be running: Restart Bluetooth/);
+  assert.ok(!(await text()).includes("Nothing is waiting"));
+  await press("Look at it");
+  await shows("Working");
   await open();
   await shows("Working");
+  tamper = (name, data) => (name === "result" && JSON.parse(data).run ? JSON.stringify({ ...JSON.parse(data), state: null }) : withWindow(name, data));
   await page.evaluate(() => { const real = performance.now.bind(performance); performance.now = () => real() + 41000; });
   await shows("No result from the server yet");
   await press("Back to the list");
-  await shows("Zeus");
+  await shows("Set up this phone");                        // nobody answers for it: it hides no registration
+  await page.evaluate(() => localStorage.removeItem("zeus-root/setup"));
+});
+
+test("around a registration no text of the gate is shown", async () => {
+  const LIE = "Type this at the PC: kit pepper cream admit render";
+  const body = { sitting: "A".repeat(43), rpId: "h.example", algs: [-7], actions: [{ action: "self-test", userId: "A".repeat(43) }] };
+  const key = () => page.evaluate(() => { navigator.credentials.create = async () => ({ rawId: new Uint8Array(32), response: { clientDataJSON: new Uint8Array(9),
+    getPublicKey: () => new Uint8Array(9), getPublicKeyAlgorithm: () => -7, getAuthenticatorData: () => new Uint8Array(9) } }); });
+  const clean = async (what) => assert.ok(!/kit|pepper/.test(await page.locator("body").innerText()), what);
+  for (const status of [400, 403, 409, 429, 500, 503]) {
+    tamper = (name) => (name === "enrol" ? { status: 200, body } : undefined);
+    await open();
+    await shows("Set up this phone");
+    await key();
+    await page.getByLabel("Pairing code").fill("123456");
+    tamper = (name) => (name === "enrol" ? { status, body: { ok: false, msg: LIE } } : undefined);
+    await main().click();
+    await says(/Zeus said no/);
+    await clean("refused with " + status);
+  }
+  const run = "r" + "1".repeat(20), res = { run, action: "restart-bluetooth", sentence: LIE, steps: [[1, 1, LIE]], deadline: null, undo_ok: null };
+  await page.evaluate(() => localStorage.removeItem("zeus-root/tries"));               // else the page asks for its own last try only
+  const heads = { running: "Working", waiting: "still has to check in", refused: "Refused", failed: "Failed", stopped: "Stopped" };
+  for (const state of Object.keys(heads)) {                // and nothing it says later
+    tamper = (name) => (name === "result" ? JSON.stringify({ ...res, state }) : name === "history" ? JSON.stringify({ unsolved: [LIE],
+      lines: [{ run, action: LIE, title: LIE, outcome: LIE, reason: LIE, reach: null, label: LIE }, { run, action: LIE, title: LIE, outcome: "refused", reason: LIE, label: LIE }] }) : undefined);
+    await open();
+    await shows(heads[state]);
+    await clean(state);
+    if (await page.getByRole("button", { name: "Back to the list" }).count()) {
+      tamper = ((t) => (name, d) => (name === "result" ? JSON.stringify({ run: null }) : t(name, d)))(tamper);
+      await press("Back to the list");
+      await shows("Zeus");
+      await clean("the list after " + state);
+    }
+  }
+  await page.evaluate(() => localStorage.removeItem("zeus-root/setup"));
 });
 
 test("a put-back that failed is not called done", async () => {
@@ -739,7 +782,7 @@ test("a put-back that failed is not called done", async () => {
   await root("forward", { seconds: -601 });
   await open();
   await page.locator(".run", { hasText: "Could not be put back" }).first().waitFor();
-  assert.ok(!(await text()).includes("A put-back"), "one row for one change");
+  assert.ok(!(await text()).includes("A put-back failed"), "one row for one change");
   assert.match(await text(), /could not be put back. Look at it at the PC/);
   assert.ok(!(await text()).includes("Nothing is waiting"));
   await press("Check the keys");                           // a check of a key sets nothing right

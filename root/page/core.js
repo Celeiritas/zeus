@@ -167,17 +167,48 @@ export function keyList(storage) {
   };
 }
 
-/** The line of the last change that could not be put back and that nothing has set right since, or null. `lines`: the run log
- * as the gate gives it, oldest first; `undoOf(action)`: the other half of its pair, or null. Checks, refusals and runs of
- * other actions say nothing about it; a run of the pair that ended well, or that was put back, does. */
-export function notPutBack(lines, undoOf) {
-  const failed = (x) => x.reach === "undo-failed" || x.undo === "failed", over = new Set();
-  for (const x of [...lines].reverse()) {
-    if (over.has(x.action)) continue;
-    if (failed(x)) return x;
-    if (x.outcome === "done" || x.outcome === "undone" || x.reach === "undone") over.add(x.action).add(undoOf(x.action));
-  }
-  return null;
+/** Every sentence the gate refuses with (root/zeus_root_gate/refusal.py; a test compares the two). The page shows these and no
+ * other: a gate that was taken over would write its own instructions there, with words to type at the PC. */
+const REFUSALS = new Set([
+  "This address answers only the key page.",
+  "Zeus is busy; try again in a moment.",
+  "The request could not be read.",
+  "Only POST is allowed.",
+  "There is nothing at this address.",
+  "A request needs its length; a chunked body is refused.",
+  "A request needs exactly one length.",
+  "The request is too big.",
+  "Only JSON is accepted.",
+  "Too many requests at once from this device; try again in a moment.",
+  "The request was not in the expected shape.",
+  "Zeus could not tell which device and login this is.",
+  "This login may not use the key page.",
+  "Too many tries; wait a few minutes.",
+  "Root's settings could not be read. Look at the last runs before you try again.",
+  "This action is not on the list. Nothing ran.",
+  "This key is not registered for this device. Nothing ran.",
+  "A game is running; try after the game. Nothing ran.",
+  "Zeus does not know this try of this device. Look at the last runs before you start again.",
+  "This try took too long. Look at the last runs before you start again.",
+  "This key was not offered for this try. Nothing ran.",
+  "Root has not taken the earlier tries yet; wait a moment.",
+  "This device started no such run.",
+  "No registration is open. Start at the PC.",
+  "Too many registration tries; start again at the PC.",
+  "Something went wrong in the gate. Try again.",
+]);
+export const refusal = (status, msg) => (REFUSALS.has(msg) ? msg : "Zeus said no (" + (Number.isInteger(status) ? status : 0) + ").");
+
+/** Is a registration under way, or was one within the hour? By this phone's own clock and memory only: nothing the gate says
+ * ends it. Meanwhile the page shows no text that came through the gate, because the PC may be asking for the five words. */
+export function ceremony(storage) {
+  const NAME = "zeus-root/setup";
+  let here = null;
+  const near = (t, now) => Number.isFinite(t) && Math.abs(now - t) < 3600;
+  return {
+    begin(now) { here = now; try { storage.setItem(NAME, String(now)); } catch { /* this page still knows it */ } },
+    on(now) { try { return near(here ?? NaN, now) || near(Number(storage.getItem(NAME) ?? NaN), now); } catch { return near(here ?? NaN, now); } },
+  };
 }
 
 /** The five words of a registration that may still wait at the PC, for an hour: the page can be reloaded meanwhile. */

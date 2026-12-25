@@ -10,7 +10,9 @@ const POLL_MS = 1000, CALL_MS = 8000, SILENT_MS = 4000;
 const main = document.getElementById("main"), live = document.getElementById("live");
 const memory = core.expMemory(storageOrThrower());
 const tries = core.tries(storageOrThrower()), myKeys = core.keyList(storageOrThrower()),
-  five = core.shownWords(storageOrThrower());
+  five = core.shownWords(storageOrThrower()), registering = core.ceremony(storageOrThrower());
+/** Text that came through the gate: root's sentence, a script's step, a name. None of it around a registration (core.ceremony). */
+const heardText = (text) => (typeof text === "string" && !registering.on(now()) ? text : "");
 let list = null;                                          // { sha, actions: Map }
 let view = 0;                                             // goes up with every screen: a timer of an older one stops
 let dead = false;
@@ -93,7 +95,7 @@ async function call(name, body) {
     obj = await r.json();
   } catch { throw new Silent(); }
   if (status === 200) return obj;
-  if (obj && typeof obj.msg === "string") throw new Refused(status, obj.msg);
+  if (obj && typeof obj.msg === "string") throw new Refused(status, core.refusal(status, obj.msg));
   throw new Silent();                                      // Serve answers for a gate that does not
 }
 
@@ -174,13 +176,12 @@ async function open() {
     try { waiting = await call("result", {}); } catch (e) { if (e instanceof Silent) throw e; refused = e; }
     if (view !== from) return;                             // another screen came first: this answer is late
     if (waiting && waiting.run && tries.nonceOf(waiting.run)) return follow(waiting.run, waiting);
-    let mine = tries.latest(now(), 900);
-    if (mine && passed.has(mine.run)) mine = null;         // handed over a moment ago, and root is still at it
+    const mine = tries.latest(now(), 900);                 // handed over a moment ago, and root is still at it
     if (mine) {
       let res = null;
       try { res = await stateOf(mine.run); } catch (e) { if (e instanceof Silent) throw e; }     // it never got that far
       if (view !== from) return;
-      if (res && !ENDS[res.state]) return follow(mine.run, res);
+      if (res && !ENDS[res.state] && (res.state || !passed.has(mine.run))) return follow(mine.run, res);
     }
     try { window_ = await call("enrol", {}); } catch (e) { if (e instanceof Silent) throw e; }
     if (view !== from) return;
@@ -205,25 +206,29 @@ const REASONS = { paused: "root changes are paused", "rate-limit": "too often", 
   expired: "too late", "used-nonce": "sent twice", "list-changed": "the list had changed", signature: "a wrong signature",
   "revoked-key": "the key was ended", "unknown-key": "an unknown key", "wrong-device": "another device",
   "older-than-last": "a newer one came first", "script-changed": "its script had changed", "root-files": "root's files are not in order" };
+let ahead = null;                                         // a run that was still going when the owner went to the list
 const passed = new Set();                                 // tries without a result that the owner walked away from
 let left = null;                                          // a waiting run of another browser that the owner walked away from
 
 /** The list. A run that waits for this phone's check-in comes before it, also when it starts to wait only later. */
 async function home() {
   const from = view;
-  let lines = null, quiet = false, waiting = null;
+  let lines = null, unsolved = null, quiet = false, waiting = null;
   try {
     waiting = await waitingRun();
-    lines = (await call("history", {})).lines;
+    ({ lines, unsolved } = await call("history", {}));
   } catch (e) { if (view !== from) return; if (e instanceof Silent) return silent(home); quiet = true; }
   if (view !== from) return;                               // another screen came first: this answer is late
   if (waiting) return follow(waiting.run, waiting);
+  const still = ahead;
   const of = (kind) => [...list.actions.values()].filter((a) => a.kind === kind);
   const item = (a) => h("li", {}, button(a.title, () => ask(a), "", a.icon));
   const history = Array.isArray(lines) ? lines.filter((x, _, all) => !(ofUndo(x) && all.some((y) => PUT_BACK[y.reach] && y.run === "r" + x.run.slice(1)))) : [];
-  const undoOf = (id) => (list.actions.get(id) || {}).undo || null, bad = core.notPutBack(history, undoOf);
-  const me = show("Zeus", bad && h("p", { class: "state small bad" }, icon("cross"), h("span", { class: "word" }, (bad.title || "A change") + ": could not be put back. Look at it at the PC.")),
-    h("p", { class: "quiet" }, (bad || quiet || left ? "" : "Nothing is waiting for you. ") + "Choose something below; you confirm it with your fingerprint."),
+  const bad = Array.isArray(unsolved) && unsolved.length > 0;
+  const me = show("Zeus", still && h("p", {}, "This may still be running: " + (titleOf(tries.actionOf(still)) || "a change") + "."),
+    still && button("Look at it", () => follow(still, null), "", "clock"),
+    bad && unsolved.map((id) => h("p", { class: "state small bad" }, icon("cross"), h("span", { class: "word" }, (titleOf(id) || "A change") + ": could not be put back. Look at it at the PC."))),
+    h("p", { class: "quiet" }, (bad || quiet || left || still ? "" : "Nothing is waiting for you. ") + "Choose something below; you confirm it with your fingerprint."),
     h("h2", {}, "Change something"), h("ul", {}, [...of("change"), ...of("put-back")].map(item)),
     h("h2", {}, "Check"), h("ul", {}, of("check").map(item), h("li", {}, button("Check the keys of this phone", checkKeys, "", "key"))),
     h("h2", {}, "Last runs"),
@@ -250,10 +255,10 @@ const ofUndo = (x) => typeof x.run === "string" && x.run[0] === "u";
 
 function runLine(x) {
   const [kind, ic, word] = ofUndo(x) ? (x.outcome === "undone" ? ["wait", "back", "A put-back ran"] : ["bad", "cross", "A put-back failed"])
-    : x.undo === "failed" ? PUT_BACK["undo-failed"] : PUT_BACK[x.reach] || OUTCOMES[x.outcome] || ["wait", "warn", String(x.outcome || "Unreadable line")];
-  const why = x.outcome === "refused" && x.reason ? ": " + (REASONS[x.reason] || x.reason) : "";
+    : x.undo === "failed" ? PUT_BACK["undo-failed"] : PUT_BACK[x.reach] || OUTCOMES[x.outcome] || ["wait", "warn", "Unreadable line"];
+  const why = x.outcome === "refused" && x.reason ? ": " + (REASONS[x.reason] || heardText(x.reason) || "see the log") : "";
   return h("li", { class: "run " + kind }, icon(ic), h("span", {}, h("span", { class: "word" }, word), why),
-    h("span", { class: "quiet" }, [x.title || (x.outcome === "key-checked" ? "A check of one key" : x.action), x.t && day(x.t), x.label].filter(Boolean).join(" · ")));
+    h("span", { class: "quiet" }, [x.outcome === "key-checked" ? "A check of one key" : titleOf(x.action) || "An action that is not on the list", x.t && day(x.t), heardText(x.label)].filter(Boolean).join(" · ")));
 }
 
 // --- asking ----------------------------------------------------------------------------------------------------------
@@ -330,7 +335,9 @@ async function follow(run, first) {
     text.textContent = sentence;
     say(word + " " + sentence);
   };
-  const walk = () => { passed.add(run); open(); };         // open() still finds it when it waits for the check-in
+  const walk = () => {                                     // one that runs stays first; one nobody answers for hides nothing
+    if (res && res.state === "running") { ahead = run; home(); } else { passed.add(run); open(); }
+  };
   const leave = (go) => { if (!main.querySelector("button")) main.append(homeButton(go)); };
   const awake = async () => {                              // the phone drops it whenever the page is hidden
     if (document.visibilityState !== "visible" || (lock && !lock.released)) return;
@@ -348,7 +355,7 @@ async function follow(run, first) {
         ? " If the change cut your phone off, it is put back by itself " + back + "." : " What was started goes on without it."));
       return;
     }
-    if (res) steps.replaceChildren(...(res.steps || []).map(([n, of, s]) => h("li", { class: "quiet" }, n + " of " + of + ": " + s)));
+    if (res) steps.replaceChildren(...stepLines(res));
     if (state === "waiting") {
       set("Your phone still has to check in", nonce ? "One moment: this page does it by itself."
         : "This change will be undone " + back + (res.deadline ? " or a little later" : "") + ". To keep it, open Zeus in the browser you started it from.");
@@ -386,14 +393,18 @@ function nextStep(res, a) {
   return a && a.undo ? "Look at it at the PC before you try anything else." : "Try it once more. If it fails again, look at it at the PC.";
 }
 
+const stepLines = (res) => (res.steps || []).map(([n, of, s]) => h("li", { class: "quiet" }, Number(n) + " of " + Number(of) + (heardText(s) ? ": " + heardText(s) : "")));
+
 function finished(res, a) {
+  const said = heardText(res.sentence) || (["done", "undone"].includes(res.state) || !registering.on(now()) ? "" : "Within an hour of a registration this page shows no details. Look at the PC.");
+  if (ahead === res.run) ahead = null;
   if (res.state === "done") five.proven(tries.keyOf(res.run));
   const [kind, ic, word] = ENDS[res.state], undo = a && a.undo && list.actions.get(a.undo);
-  show(stateHead(kind, ic, word), a && !(res.sentence || "").includes(a.title) && h("p", {}, a.title), res.sentence && h("p", {}, res.sentence), nextStep(res, a) && h("p", {}, nextStep(res, a)),
+  show(stateHead(kind, ic, word), a && !said.includes(a.title) && h("p", {}, a.title), said && h("p", {}, said), nextStep(res, a) && h("p", {}, nextStep(res, a)),
     res.state === "done" && a && a.can_cut_you_off && h("p", { class: "quiet" }, "The server still answers this phone."),
-    res.steps && res.steps.length ? h("ol", {}, res.steps.map(([n, of, s]) => h("li", { class: "quiet" }, n + " of " + of + ": " + s))) : null,
+    res.steps && res.steps.length ? h("ol", {}, stepLines(res)) : null,
     res.state === "done" && undo ? button(undo.button, () => ask(undo), "", undo.icon) : null, homeButton());
-  say(word + ". " + (res.sentence || ""));
+  say(word + ". " + said);
 }
 
 // --- the check of every key ------------------------------------------------------------------------------------------
@@ -416,7 +427,7 @@ function checkKeys() {
         const works = res.state === "done";
         if (works) five.proven(tries.keyOf(run));
         status.className = "state small " + (works ? "ok" : "bad");
-        status.replaceChildren(icon(works ? "check" : "cross"), h("span", { class: "word" }, works ? "Works" : res.sentence || "Root has not answered."));
+        status.replaceChildren(icon(works ? "check" : "cross"), h("span", { class: "word" }, works ? "Works" : heardText(res.sentence) || "This key did not check out. Look at the PC."));
       } catch (e) { status.textContent = e instanceof Silent ? "The server does not answer." : e.message; }
       b.setAttribute("aria-disabled", "false");
       say(a.title + ": " + status.textContent);
@@ -451,6 +462,7 @@ async function findKeys() {
 // --- the first registration ------------------------------------------------------------------------------------------
 
 function setup(w) {
+  registering.begin(now());
   const wanted = w.actions.map((x) => ({ ...x, a: list.actions.get(x.action) }));
   if (!wanted.length || wanted.some((x) => !x.a) || w.rpId !== HOST) return failed(new Stop("The registration does not fit this page's list. Close it at the PC and start again."));
   const code = h("input", { class: "code", inputmode: "numeric", autocomplete: "off", maxlength: "7", "aria-describedby": "note" });
@@ -481,6 +493,7 @@ function setup(w) {
       const words = await loadWords();
       myKeys.set(await Promise.all(made.map(async (k) => ({ ref: await core.keyRef(k.credentialId), action: k.action }))));
       const check = await core.checkWords(w.sitting, made.map((k, i) => ({ ...k, userId: wanted[i].userId })), words);
+      registering.begin(now());
       five.keep(check, myKeys.all().map((k) => k.ref), now());
       return compare(check, () => { again("Type the code again. The keys are made already."); });
     } catch (e) {
