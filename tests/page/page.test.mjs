@@ -723,6 +723,7 @@ test("a run that never gets an end does not hold the page", async () => {
   await open();
   await shows("Working");
   tamper = (name, data) => (name === "result" && JSON.parse(data).run ? JSON.stringify({ ...JSON.parse(data), state: null }) : withWindow(name, data));
+  await page.waitForTimeout(2600);                         // the page has asked again and heard that nobody answers
   await page.evaluate(() => { const real = performance.now.bind(performance); performance.now = () => real() + 41000; });
   await shows("No result from the server yet");
   await press("Back to the list");

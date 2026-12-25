@@ -7,7 +7,6 @@ import os
 import re
 import stat
 
-from datetime import datetime
 from zeus_root import canon, config, games, logs, state
 
 from . import inbox, store
@@ -257,42 +256,43 @@ class Calls:
     def _unsolved(self, actions):
         """The ids of the changes that could not be put back and that nothing has set right since, however long ago and however
         many other runs followed. What sets it right: a run of the pair that ended well, or that was put back, by its own undo
-        or a later one. Root writes a run's result before its line, and on a full disk only the result: the later one counts."""
+        or a later one. The order is the log's, never a clock's: that may have been set back.
+        On a full disk root writes only the result; until its line comes nobody knows its place, so a failure there is said."""
         pairs = {frozenset((a.id, a.undo)) for a in actions.values() if a.undo is not None}
-        last = {}                                          # pair -> (when, the action when it is unsolved, else None)
-
-        def verdict(x):
-            if x.get("reach") == "undo-failed" or x.get("undo_ok") is False:
-                return x["action"]
-            good = x.get("undo_ok") is True or x.get("reach") == "undone" or \
-                (x["outcome"] if "outcome" in x else x.get("state")) in ("done", "undone")
-            return None if good else False                 # False: it says nothing about the setting
-
-        def note(x, when):
-            pair = next((p for p in pairs if x.get("action") in p), None) if isinstance(x.get("action"), str) else None
-            said = verdict(x) if pair is not None else False
-            if said is not False and (pair not in last or when > last[pair][0]):
-                last[pair] = (when, said)
+        names = [b'"%s"' % a.encode() for p in pairs for a in p]
+        pair_of = {a: p for p in pairs for a in p}
+        pending, last, found = {}, {}, []                  # run -> action; pair -> True once the log has spoken about it
         try:
-            names = [b'"%s"' % a.encode() for p in pairs for a in p]
-            for path in sorted((p for p in self.ctx.log.iterdir() if logs.RUN_FILE_RE.fullmatch(p.name)), key=lambda p: p.name,
-                               reverse=True):
-                for raw in _backwards(path):
-                    if len(last) == len(pairs):
-                        break
-                    if any(n in raw for n in names):
-                        x = _object(raw)
-                        if x.get("action") not in {a for p in last for a in p}:        # in a log the last line counts, not its time
-                            note(x, _seconds(x.get("t")))
             for path in (self.ctx.run / "results").iterdir():
                 res = self._result(path.stem) if logs.RUN_RE.fullmatch(path.stem) and path.suffix == ".json" else None
-                if res is not None:
-                    note(res, _seconds(res["updated"]))
+                if res is not None and res["undo_ok"] is False and res["action"] in pair_of:
+                    pending[path.stem] = res["action"]
         except FileNotFoundError:
             pass                                           # a result that went meanwhile, or no folder yet
         except OSError:
             raise Refused("files") from None
-        return [a for _, a in sorted((v for v in last.values() if v[1] is not None), reverse=True)]
+        try:
+            for path in sorted((p for p in self.ctx.log.iterdir() if logs.RUN_FILE_RE.fullmatch(p.name)), key=lambda p: p.name,
+                               reverse=True):
+                for raw in _backwards(path):
+                    if len(last) == len(pairs) and not pending:
+                        break
+                    if not any(n in raw for n in names):
+                        continue
+                    x = _object(raw)
+                    if x.get("action") not in pair_of:
+                        continue
+                    pending.pop(x.get("run"), None)        # its line is there, so the log's order speaks for it
+                    if pair_of[x["action"]] in last:
+                        continue
+                    if x.get("reach") == "undo-failed" or x.get("undo_ok") is False:
+                        last[pair_of[x["action"]]] = True
+                        found.append(x["action"])
+                    elif x.get("undo_ok") is True or x.get("reach") == "undone" or x.get("outcome") in ("done", "undone"):
+                        last[pair_of[x["action"]]] = True
+        except OSError:
+            raise Refused("files") from None
+        return list(dict.fromkeys([*pending.values(), *found]))
 
     # --- enrol ------------------------------------------------------------------------------------------------------
     def window(self):
@@ -359,13 +359,6 @@ def _object(raw):
     except canon.Malformed:
         return {}
     return x if isinstance(x, dict) else {}
-
-
-def _seconds(text):
-    try:
-        return datetime.fromisoformat(text).timestamp()
-    except (TypeError, ValueError):
-        return 0.0
 
 
 def _backwards(path):

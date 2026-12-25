@@ -131,7 +131,8 @@ test("the button's second", () => {
 test("the five words stay for an hour, and rubbish is none", () => {
   const s = storage(), w = core.shownWords(s), five = ["kit", "pepper", "cream", "admit", "render"];
   assert.equal(w.get(NOW), null);
-  w.keep(five, ["a1"], NOW);
+  w.keep(five, ["a1"], NOW, "s1");
+  assert.deepEqual([w.sentFor("s1"), w.sentFor("s2")], [true, false]);
   assert.deepEqual(w.get(NOW + 3599), five);
   assert.equal(w.get(NOW + 3601), null);
   w.proven("b2");                                          // an older key of the same phone

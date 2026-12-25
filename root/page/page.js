@@ -157,7 +157,7 @@ function failed(e, retry) {
 }
 
 function silent(retry) {
-  const me = show(stateHead("wait", "warn", "The server does not answer"),
+  const me = show(stateHead("wait", "warn", "The server does not answer"), list && notBackLines([...broken]),
     h("p", {}, "This page keeps trying by itself. Is Tailscale on, on this phone?"),
     h("p", { class: "quiet" }, "If a change just cut the phone off, wait: without a sign from this phone it is put back by itself after 10 minutes."),
     button("Try now", retry, "main"));
@@ -174,17 +174,16 @@ async function open() {
     try { waiting = await call("result", {}); } catch (e) { if (e instanceof Silent) throw e; refused = e; }
     if (view !== from) return;                             // another screen came first: this answer is late
     if (waiting && waiting.run && !away.has(waiting.run) && tries.nonceOf(waiting.run)) return follow(waiting.run, waiting);
-    for (const mine of tries.pending(now())) {             // handed over, and perhaps root is still at it
-      if (away.has(mine.run)) continue;
-      let res = null, unknown = false;
-      try { res = await stateOf(mine.run); } catch (e) { unknown = e instanceof Refused && e.status === 404; if (!unknown && !(e instanceof Silent || e instanceof Refused)) throw e; }
-      if (view !== from) return;
-      if (unknown || (res && ENDS[res.state])) tries.over(mine.run);
-      else if (!res || res.state || !passed.has(mine.run)) return follow(mine.run, res);      // no answer now is no end: follow() asks on
-    }
+    // every try that was handed over and has no end yet gets its watcher now, so none can hide the check-in of another
+    const watched = tries.pending(now()).map((t) => watch(t.run));
+    await Promise.all(watched.map((w) => w.asked));
+    if (view !== from) return;
+    const at = (states) => watched.find((w) => w.on && !away.has(w.run) && states.includes(w.res && w.res.state));
+    const first = at(["waiting"]) || at(["running"]) || watched.find((w) => w.on && !away.has(w.run) && !passed.has(w.run));
+    if (first) return follow(first.run, first.res);
     try { window_ = await call("enrol", {}); } catch (e) { if (e instanceof Silent) throw e; }
     if (view !== from) return;
-    if (window_) return setup(window_);
+    if (window_) return five.sentFor(window_.sitting) && five.get(now()) ? compare(five.get(now())) : setup(window_);
     const words = five.get(now());                         // a registration the PC may still be asking about; 403: no owner yet
     if (words && (refused ? refused.status === 403 : !WANTED && !(waiting.run && !away.has(waiting.run)))) return compare(words);
     if (refused) throw refused;
@@ -205,22 +204,47 @@ const REASONS = { paused: "root changes are paused", "rate-limit": "too often", 
   expired: "too late", "used-nonce": "sent twice", "list-changed": "the list had changed", signature: "a wrong signature",
   "revoked-key": "the key was ended", "unknown-key": "an unknown key", "wrong-device": "another device",
   "older-than-last": "a newer one came first", "script-changed": "its script had changed", "root-files": "root's files are not in order" };
-let ahead = null;                                         // a run that was still going when the owner went to the list
 const passed = new Set();                                 // tries without a result that the owner walked away from
-const away = new Set();                                   // runs that wait and that the owner walked away from: named on the list, not shown first
+const away = new Set();                                   // runs under way that the owner walked away from: named on the list, not shown first
+const broken = new Set();                                 // actions whose undo failed, as this page saw it, until the history was read
+let homeView = -1;
 
-/** The check-ins of a run go on while the owner looks at something else. */
-async function checkInBehind(run, nonce) {
-  handed++;
-  try {
-    for (;;) {
-      await sleep(POLL_MS * 2);
-      let res = null;
-      try { res = await stateOf(run, nonce); } catch (e) { if (e instanceof Refused && e.status === 404) break; continue; }
-      if (ENDS[res.state]) { tries.over(run); break; }
+// --- the watcher of a run: one for each, whatever is on screen ---------------------------------------------------------
+
+const watchers = new Map();
+
+/** Asks for the state of a run until it has an end, and checks in while it waits. A screen that shows the run reads it here and
+ * never asks by itself. asked: the first answer came, or did not. on: it still asks. unknown: Zeus knows no such try. */
+function watch(run, first = null) {
+  if (watchers.has(run)) return watchers.get(run);
+  const nonce = tries.nonceOf(run), t = tries.pending(now()).find((x) => x.run === run);
+  const w = { run, res: first, on: true, unknown: false, quiet: null, heard: performance.now(), shown: 0 };
+  watchers.set(run, w);
+  const end = () => { w.on = false; tries.over(run); watchers.delete(run); away.delete(run); };
+  const ask = async () => {
+    const before = w.res && w.res.state;
+    try {
+      w.res = await stateOf(run, before === "waiting" ? nonce : null);
+      w.heard = performance.now();
+      w.quiet = null;
+      if (ENDS[w.res.state]) {
+        end();
+        if (w.res.state === "failed" && w.res.undo_ok === false) broken.add(tries.actionOf(run) || w.res.action);
+      } else if (!w.res.state && t && now() - t.t > 900 && !w.shown) end();      // root answers a try within minutes, or never
+    } catch (e) {
+      w.quiet = e instanceof Refused ? e : new Silent();          // busy, or cut off: one missing answer is no end
+      if (e instanceof Refused && e.status === 404) { w.unknown = true; end(); }
     }
-  } finally { handed--; away.delete(run); if (ahead === run) ahead = null; }
+    if (view === homeView && !dead && (w.res && w.res.state) !== before) home();       // the list says what is under way, and what failed
+  };
+  w.asked = first ? Promise.resolve() : ask();
+  (async () => {
+    await w.asked;
+    while (w.on) { await sleep(w.shown ? POLL_MS : 2 * POLL_MS); if (w.on) await ask(); }
+  })();
+  return w;
 }
+const underWay = (w) => w.on && w.res && ["running", "waiting"].includes(w.res.state);
 
 /** The list. A run that waits for this phone's check-in comes before it, also when it starts to wait only later. */
 async function home() {
@@ -231,30 +255,26 @@ async function home() {
     if (view !== from) return;
     if (waiting) return follow(waiting.run, waiting);      // before anything else is asked: a check-in waits for nothing
     ({ lines, unsolved } = await call("history", {}));
+    broken.clear();                                        // the gate read the whole log
   } catch (e) { if (view !== from) return; if (e instanceof Silent) return silent(home); quiet = true; }
   if (view !== from) return;                               // another screen came first: this answer is late
-  const still = ahead;
+  const still = [...watchers.values()].filter(underWay);
   const of = (kind) => [...list.actions.values()].filter((a) => a.kind === kind);
   const item = (a) => h("li", {}, button(a.title, () => ask(a), "", a.icon));
   const history = Array.isArray(lines) ? lines.filter((x, _, all) => !(ofUndo(x) && all.some((y) => PUT_BACK[y.reach] && y.run === "r" + x.run.slice(1)))) : [];
-  const bad = Array.isArray(unsolved) && unsolved.length > 0;
-  const me = show("Zeus", still && h("p", {}, "This may still be running: " + (titleOf(tries.actionOf(still)) || "a change") + "."),
-    still && button("Look at it", () => follow(still, null), "", "clock"),
-    bad && unsolved.map((id) => h("p", { class: "state small bad" }, icon("cross"), h("span", { class: "word" }, (titleOf(id) || "A change") + ": could not be put back. Look at it at the PC."))),
-    h("p", { class: "quiet" }, (bad || quiet || away.size || still ? "" : "Nothing is waiting for you. ") + "Choose something below; you confirm it with your fingerprint."),
+  const notBack = [...new Set([...(Array.isArray(unsolved) ? unsolved : []), ...broken])], bad = notBack.length > 0;
+  homeView = show("Zeus", still.map((w) => [h("p", {}, w.res.state === "waiting" ? "This waits for your phone's check-in, and this page goes on with it: " + titleOf(w.res.action) + "."
+    : "This may still be running: " + (titleOf(tries.actionOf(w.run)) || "a change") + "."), button("Look at it", () => { away.delete(w.run); follow(w.run, w.res); }, "", "clock")]),
+    notBackLines(notBack),
+    h("p", { class: "quiet" }, (bad || quiet || away.size || still.length ? "" : "Nothing is waiting for you. ") + "Choose something below; you confirm it with your fingerprint."),
     h("h2", {}, "Change something"), h("ul", {}, [...of("change"), ...of("put-back")].map(item)),
     h("h2", {}, "Check"), h("ul", {}, of("check").map(item), h("li", {}, button("Check the keys of this phone", checkKeys, "", "key"))),
     h("h2", {}, "Last runs"),
     quiet ? h("p", {}, "The last runs could not be read.") : history.length ? h("ul", {}, history.slice().reverse().map(runLine))
       : h("p", { class: "quiet" }, "Nothing ran yet."));
-  while (view === me && !dead && tries.pending(now()).length) {     // one of them may still start, and then wait
-    await sleep(5000);
-    if (view !== me) return;
-    let late = null;
-    try { late = await waitingRun(); } catch { /* the next time */ }
-    if (late && view === me) return follow(late.run, late);
-  }
 }
+
+const notBackLines = (ids) => ids.map((id) => h("p", { class: "state small bad" }, icon("cross"), h("span", { class: "word" }, (titleOf(id) || "A change") + ": could not be put back. Look at it at the PC.")));
 
 async function waitingRun() {
   let res;
@@ -334,36 +354,37 @@ const ENDS = { done: ["ok", "check", "Done"], stopped: ["wait", "stop", "Stopped
 const titleOf = (action) => (list.actions.get(action) || { title: "" }).title;
 
 async function follow(run, first) {
-  const nonce = tries.nonceOf(run), mine = tries.actionOf(run);
+  const w = watch(run, first), nonce = tries.nonceOf(run), mine = tries.actionOf(run);
   const actionOf = (res) => list.actions.get(mine || (res && res.action));
   const head = stateHead("wait", "clock", "Working…"), steps = h("ol", {});
   const what = h("p", {}, titleOf(mine)), text = h("p", { class: "note" }, "Sent to the server.");
   const me = show(head, what, text, steps);
   const on = () => view === me && !dead;
-  let res = first, heard = performance.now(), quiet = null, lock = null;
-  const began = heard;
+  const began = performance.now();
+  let lock = null;
   handed++;
+  w.shown++;
   const set = (word, sentence) => {
     head.querySelector(".word").textContent = word;
     text.textContent = sentence;
     say(word + " " + sentence);
   };
-  const walk = () => {                                     // one that runs stays first; one nobody answers for hides nothing
-    if (res && res.state === "waiting") { away.add(run); if (nonce) { ahead = run; checkInBehind(run, nonce); } home(); } else if (res && res.state === "running") { ahead = run; home(); } else { passed.add(run); open(); }
+  const walk = () => {                                     // the watcher goes on. One nobody answers for hides nothing
+    if (underWay(w)) { away.add(run); home(); } else { passed.add(run); open(); }
   };
-  const leave = (go) => { if (!main.querySelector("button")) main.append(homeButton(go)); };
+  const leave = () => { if (!main.querySelector("button")) main.append(homeButton(walk)); };
   const awake = async () => {                              // the phone drops it whenever the page is hidden
     if (document.visibilityState !== "visible" || (lock && !lock.released)) return;
     try { lock = await navigator.wakeLock.request("screen"); } catch { /* the screen may go dark: nothing else changes */ }
   };
   const tell = () => {
-    const a = actionOf(res), state = res && res.state;
+    const res = w.res, a = actionOf(res), state = res && res.state, long = performance.now() - began > 40000;
     const back = res && res.deadline ? "at " + time(res.deadline) : "after 10 minutes";
     if (a) what.textContent = a.title;
-    if (quiet) {
-      if (performance.now() - heard < SILENT_MS) return;
-      const why = quiet instanceof Refused ? quiet.message + " " : "";
-      if (performance.now() - began > 40000) leave(walk);
+    if (w.quiet) {
+      if (performance.now() - w.heard < SILENT_MS) return;
+      const why = w.quiet instanceof Refused ? w.quiet.message + " " : "";
+      if (long) leave();
       set(why ? "No answer yet" : "The server does not answer", why + "This page keeps trying." + (state === "waiting" || (a && a.can_cut_you_off)
         ? " If the change cut your phone off, it is put back by itself " + back + "." : " What was started goes on without it."));
       return;
@@ -372,32 +393,24 @@ async function follow(run, first) {
     if (state === "waiting") {
       set("Your phone still has to check in", nonce ? "One moment: this page does it by itself."
         : "This change will be undone " + back + (res.deadline ? " or a little later" : "") + ". To keep it, open Zeus in the browser you started it from.");
-      if (!nonce || performance.now() - began > 40000) leave(walk);
-    } else if (performance.now() - began > 40000) {        // also when it is said to run: root may have died in the middle
+      if (!nonce || long) leave();
+    } else if (long) {                                     // also when it is said to run: root may have died in the middle
       set("No result from the server yet", "It may still run. Wait a minute, then look at the last runs before you try again.");
-      leave(walk);
+      leave();
     } else set("Working…", state === "running" ? "The server is doing it now." : "Sent to the server.");
   };
   try {
     while (on()) {
-      if (res && ENDS[res.state]) return finished(res, actionOf(res));
-      if (first || quiet) tell();
+      if (w.res && ENDS[w.res.state]) return finished(w.res, actionOf(w.res));
+      if (w.unknown) throw new Stop("Zeus does not know this try. Look at the last runs before you try again.");
+      if (!w.on) return walk();
+      const other = !(w.res && w.res.state) && [...watchers.values()].find((x) => x !== w && underWay(x) && !away.has(x.run));
+      if (other) return follow(other.run, other.res);      // one that runs or waits comes before one without an answer
+      tell();
       await awake();
-      if (first) first = null; else await sleep(POLL_MS);
-      if (!on()) return;
-      try {
-        res = await stateOf(run, res && res.state === "waiting" ? nonce : null);
-        heard = performance.now();
-        quiet = null;
-        if (on() && !ENDS[res.state]) tell();
-      } catch (e) {
-        if (e instanceof Refused && e.status === 404) tries.over(run);
-        if (e instanceof Refused && e.status === 404) throw new Stop("Zeus does not know this try. Look at the last runs before you try again.");
-        if (!(e instanceof Silent || e instanceof Refused)) throw e;
-        quiet = e;                                         // busy, or cut off: a run is not over because one answer is missing
-      }
+      await sleep(250);
     }
-  } catch (e) { if (on()) failed(e); } finally { handed--; if (lock) lock.release().catch(() => {}); }
+  } catch (e) { if (on()) failed(e); } finally { handed--; w.shown--; if (lock) lock.release().catch(() => {}); }
 }
 
 /** What the owner can do about it, when root's sentence does not say it. */
@@ -412,7 +425,6 @@ const stepLines = (res) => core.progress(res.steps).map(([n, of]) => h("li", { c
 function finished(res, a) {
   const said = core.sentence(res.sentence, a && a.title) || (["done", "undone"].includes(res.state) ? "" : "The log at the PC says why.");
   tries.over(res.run);
-  if (ahead === res.run) ahead = null;
   if (res.state === "done") five.proven(tries.keyOf(res.run));
   const [kind, ic, word] = ENDS[res.state], undo = a && a.undo && list.actions.get(a.undo);
   show(stateHead(kind, ic, word), a && !said.includes(a.title) && h("p", {}, a.title), said && h("p", {}, said), nextStep(res, a) && h("p", {}, nextStep(res, a)),
@@ -507,17 +519,18 @@ function setup(w) {
       // the words first, and kept: the PC may ask for them although its answer never comes back here
       const check = await core.checkWords(w.sitting, made.map((k, i) => ({ ...k, userId: wanted[i].userId })), await loadWords());
       const refs = await Promise.all(made.map((k) => core.keyRef(k.credentialId)));
-      five.keep(check, refs, now());
+      five.keep(check, refs, now(), w.sitting);
       const go_on = (unsure) => { myKeys.set(made.map((k, i) => ({ ref: refs[i], action: k.action })));
         return compare(check, () => { again("Type the code again. The keys are made already."); }, unsure); };
       try {
         await call("enrol", { sitting: w.sitting, code: code.value.replace(/\s/g, ""), label: name.value.trim(), keys: made });
       } catch (e) {
-        maybe ||= e instanceof Silent || e.status >= 500;
+        maybe ||= e instanceof Silent || e.status >= 500;               // and once so, a later refusal takes nothing back
         if (maybe && (e instanceof Silent || e.status >= 500 || e.status === 409)) return go_on(true);
         if (!maybe) five.drop();
         throw e;
       }
+      maybe = true;
       return go_on(false);
     } catch (e) {
       if (dead) return;
@@ -589,7 +602,7 @@ function checkAddress() {
     throw new Stop("The address of this page changed.");
   }
 }
-for (const ev of ["hashchange", "popstate"]) window.addEventListener(ev, () => { if (!handed) try { checkAddress(); } catch { /* it ended */ } });
+for (const ev of ["hashchange", "popstate"]) window.addEventListener(ev, () => { if (!handed && ![...watchers.values()].some(underWay)) try { checkAddress(); } catch { /* it ended */ } });
 window.addEventListener("pageshow", (e) => { if (e.persisted) location.reload(); });
 
 if (window.top !== window) end("Stopped", "This page does not work inside another page.", false);

@@ -276,8 +276,10 @@ export function shownWords(storage) {
           && Math.abs(now - x.t) < 3600 ? x.words : null;
       } catch { return null; }
     },
-    /** refs: the keys they were made from. */
-    keep(words, refs, now) { try { storage.setItem(NAME, JSON.stringify({ words, refs, t: now })); } catch { /* they stay on screen */ } },
+    /** refs: the keys they were made from; sitting: the registration they were made for. */
+    keep(words, refs, now, sitting) { try { storage.setItem(NAME, JSON.stringify({ words, refs, sitting, t: now })); } catch { /* they stay on screen */ } },
+    /** Were keys sent for this very registration already? Then the PC may have them, and others would only confuse it. */
+    sentFor(sitting) { try { return JSON.parse(storage.getItem(NAME)).sitting === sitting; } catch { return false; } },
     drop() { try { storage.removeItem(NAME); } catch { /* an hour ends it */ } },
     /** A signature of the key `ref` was accepted: when it is one of theirs, the PC took them. An older key proves nothing. */
     proven(ref) { try { if (JSON.parse(storage.getItem(NAME)).refs.includes(ref)) storage.removeItem(NAME); } catch { /* an hour ends it */ } },

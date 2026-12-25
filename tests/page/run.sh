@@ -11,5 +11,5 @@ node --test "$R/tests/page/core.test.mjs"
 HALF=0 node --test --test-timeout=180000 "$R/tests/page/page.test.mjs" & one=$!
 HALF=1 node --test --test-timeout=180000 "$R/tests/page/page.test.mjs" & two=$!
 bad=0; wait $one || bad=1; wait $two || bad=1
-node --test --test-timeout=30000 "$R/tests/page/review.test.mjs" || bad=1       # an outside reviewer's, with answers made up in the test
+node --test --test-timeout=30000 "$R/tests/page/review.test.mjs" "$R/tests/page/third.test.mjs" || bad=1       # an outside reviewer's, with answers made up in the test
 exit $bad
