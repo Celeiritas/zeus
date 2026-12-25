@@ -376,8 +376,11 @@ def _locked_start(ctx):
     if for_undo is not None:
         try:
             s.ran = reach.due(ctx, for_undo) > 0
-        except OSError:                   # something about a wait could not be read or written
+        except (OSError, state.Broken) as e:        # something about a wait could not be read or written
             _check_ins_only(s)
+            with contextlib.suppress(OSError, state.Broken):
+                logs.attention(ctx, "watcher-failed", "A change that waits for the phone cannot be looked after (%s), so no "
+                               "new change starts until that is repaired" % e, None)
             raise
     if problem is not None:
         logs.attention(ctx, "file-rules", "Root's own files break the ownership or mode rules (%s); nothing runs "
@@ -397,7 +400,7 @@ def _check_ins_only(s):
     another wait. Nothing else is taken; it waits in the inbox for a start that can. Each check-in on its own, because its
     decision is kept (reach._keep) even when its line cannot be written."""
     for path in take.take(s.ctx, s.ctx.run / "inbox", "run", only="reach-").paths:
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, state.Broken):
             _entry(s, path, check_in=True)
 
 
@@ -500,9 +503,12 @@ def _opened(s, path):
 
 def _entry(s, path, check_in=False):
     """check_in: nothing but a check-in is taken here, whatever the entry's name says."""
-    ctx = s.ctx
-    if not _opened(s, path):
-        return
+    ctx, no_slot = s.ctx, None
+    try:
+        if not _opened(s, path):
+            return
+    except OSError as e:                  # the cap cannot be counted on a full disk: only a check-in goes on without it
+        no_slot = e
     data = take.open_entry(ctx, path)
     if isinstance(data, take.Bad):
         take.quarantine(ctx, path, data)
@@ -512,6 +518,8 @@ def _entry(s, path, check_in=False):
     except Malformed:
         take.quarantine(ctx, path, None, "malformed", data=data)
         return
+    if no_slot is not None and rec["type"] != "reach":
+        raise no_slot
     if check_in and rec["type"] != "reach":
         return                    # it stays in work/, so the next start spends its nonce and sets it aside (leftovers)
     if rec["type"] == "reach":
