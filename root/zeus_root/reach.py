@@ -52,7 +52,7 @@ DOC_SCHEMA = {"run": str, "action": str, "undo": str, "node_id": str, "login": s
               "final": (str, type(None)), "armed": bool, "boot_id": (str, type(None)),
               "boot_deadline": (int, float, type(None)), "n": int, "undone": (dict, type(None)),
               "covered": (str, type(None))}       # an older run of its pair, put back after this one's own undo had failed
-UNDONE_SCHEMA = {"ran": bool, "ok": bool, "reason": str, "out": (dict, type(None))}
+UNDONE_SCHEMA = {"ran": bool, "ok": bool, "reason": str, "out": (dict, type(None)), "missed": list}   # missed: see _cover
 FINALS = ("kept", "superseded")
 CRASHED = "root stopped before it was finished"
 
@@ -118,8 +118,8 @@ def _keep(ctx, doc):
 
 
 def _look(ctx, run):
-    """The wait of a run as root last decided it: this boot's note when there is one, else the reach file. None: it waits
-    no more. A reach file that cannot be read just now does not matter while there is a note."""
+    """The wait of a run as root last decided it: this boot's note when there is one, else the reach file; but a file that
+    says how the wait ended is never older than the note (a kill between the two leaves both). None: it waits no more. A reach file that cannot be read just now does not matter while there is a note."""
     path, note = _path(ctx, run), None
     with contextlib.suppress(FileNotFoundError):
         note = _doc(path, _note_path(ctx, run).read_bytes())
@@ -129,7 +129,7 @@ def _look(ctx, run):
         if note is None:
             raise
         return note
-    return note if doc is not None and note is not None else doc
+    return doc if doc is None or note is None or doc["final"] is not None or doc["undone"] is not None else note
 
 
 def _names(ctx):
@@ -450,7 +450,7 @@ def _handle(ctx, path, doc, loaded, after_restart):
         return False
     if not doc["armed"] and not _passed(ctx, doc):
         return False
-    if closed - {doc["run"]} and not _passed(ctx, _later(doc, REMIND_S)):
+    if not doc["armed"] and closed - {doc["run"]} and not _passed(ctx, _later(doc, REMIND_S)):
         # it may be the newer run that followed this one. Asked again each minute; five minutes past the deadline the phone,
         # which may be cut off, counts more
         raise _Unsettled("%s does not open, so nobody knows yet whether it followed %s" % (min(closed), doc["run"]))
@@ -470,7 +470,7 @@ def _handle(ctx, path, doc, loaded, after_restart):
 
 def _undone(ran, ok, reason, out):
     return {"ran": ran, "ok": ok, "reason": reason, "out": None if out is None else {
-        "exit": out.exit, "secs": out.secs, "staged": out.staged, "timed_out": out.timed_out}}
+        "exit": out.exit, "secs": out.secs, "staged": out.staged, "timed_out": out.timed_out}, "missed": []}
 
 
 def note_undone(ctx, run, out):
@@ -488,10 +488,23 @@ def _later(doc, secs):
 
 def _cover(ctx, doc):
     """An undo just worked. A newer change of the pair whose own undo failed before, and could not be noted, is off with it:
-    the setting is as it was before both, so that undo is not tried again (it would change it once more)."""
-    for _, d in _readable(ctx):
+    the setting is as it was before both, so that undo is not tried again (it would change it once more). One that does not
+    open just now is noted here as missed, and is covered when it does (_missed)."""
+    docs, closed = _scan(ctx)
+    if closed:
+        doc = dict(doc, undone=dict(doc["undone"], missed=sorted(closed)))
+        with contextlib.suppress(OSError):
+            _keep(ctx, doc)
+    for _, d in docs:
         if d["n"] > doc["n"] and d["armed"] and d["final"] is None and d["undone"] is None and _pair(d) == _pair(doc):
             _keep(ctx, dict(d, covered=doc["run"]))
+    return doc
+
+
+def _missed(ctx, doc):
+    """The older run of its pair whose undo worked while this one's file did not open, or None."""
+    return next((d["run"] for _, d in _readable(ctx) if d["n"] < doc["n"] and _pair(d) == _pair(doc) and doc["armed"]
+                 and d["undone"] is not None and d["undone"]["ok"] and doc["run"] in d["undone"]["missed"]), None)
 
 
 def _finish_covered(ctx, path, doc, loaded):
@@ -529,6 +542,8 @@ def put_back(ctx, path, doc, loaded, reason):
     urun = runner.undo_run_id(run)
     title = _title(loaded, doc["action"])
     undo = loaded.actions.get(doc["undo"])
+    if doc["undone"] is None and doc["covered"] is None:
+        doc = dict(doc, covered=_missed(ctx, doc))
     if doc["undone"] is None and doc["covered"] is not None:
         return _finish_covered(ctx, path, doc, loaded)
     written = doc["undone"] is not None
@@ -546,7 +561,7 @@ def put_back(ctx, path, doc, loaded, reason):
             _keep(ctx, doc) if ok else _save(ctx, doc)
         if ok:
             with contextlib.suppress(OSError):
-                _cover(ctx, doc)
+                doc = _cover(ctx, doc)
     ran, ok = doc["undone"]["ran"], doc["undone"]["ok"]
     why = (CRASHED if reason == CRASHED else "your phone did not check in"
            + ("" if reason == "no check-in" else " (%s)" % reason[len("no check-in, "):]))
@@ -557,13 +572,18 @@ def put_back(ctx, path, doc, loaded, reason):
     else:
         logs.write_result(ctx, run, state="failed", deadline=None, remind_at=None, undo_ran=ran, undo_ok=False,
                           sentence="%s could not be put back after %s: its undo failed." % (title, why), **_known(doc))
+    said = written                    # a wait that cannot be closed yet comes here at every tick: the owner is told once
     if not (written and _final_line_written(ctx, run)):
+        said = False
         logs.append_run(ctx, dict(doc["pending"], reach="undone" if ok else "undo-failed"))
     if not (written and any(x is not None and x.get("run") == urun and x.get("of") == run
                             for _, _, x, _ in logs.iter_run_lines(ctx))):
+        said = False
         logs.append_run(ctx, dict({"run": urun, "of": run, "action": doc["undo"], "outcome": "undone" if ok else
                                    "failed", "reason": reason, "undo_ran": ran}, **(doc["undone"]["out"] or {})))
-    if ok:
+    if said:
+        pass
+    elif ok:
         logs.attention(ctx, "put-back", "%s was put back: %s" % (title, why), run)
     else:
         logs.attention(ctx, "undo-failed", "%s could not be put back: its undo failed" % title, run)
