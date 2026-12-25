@@ -1049,25 +1049,26 @@ class OrderTest(ReachCase):
                 self.assertEqual(reach.waiting(self.ctx), [])
 
     def test_the_newer_wait_stays_until_the_older_one_is_settled(self):
-        """It is the only evidence that the older one may not be put back; here just the older one cannot be written."""
+        """Closed, then opened; the opening is put back, so the ports are closed. The opening's wait is the only evidence that
+        the closing may not be put back too, and here just the closing's cannot be written."""
         self.ports.write_text("open\n")
         _, older = self.closed()
         self.at(300)
-        newer = self.cut_off(self.close, reach, "begin")
+        newer = self.cut_off(self.open, reach, "begin")
         real = reach._save
 
         def save(ctx, doc):
             if doc["run"] == older:
                 raise OSError(28, "No space left on device")
             real(ctx, doc)
-        self.at(400)
-        self.put(self.close.check_in(newer))
+        self.at(2000)
         with mock.patch.object(reach, "_save", save), self.assertRaises(OSError):
             runner.start(self.ctx)
+        self.assertEqual(self.ports.read_text().strip(), "close")
         self.assertTrue(self.reach_file(newer).exists())
-        self.at(2000)
         self.start()
         self.assertEqual((self.ports.read_text().strip(), reach.waiting(self.ctx)), ("close", []))
+        self.assertEqual([logs.read_result(self.ctx, r)["state"] for r in (older, newer)], ["superseded", "undone"])
 
     def test_a_child_left_behind_does_not_keep_the_lock(self):
         self.scripts(close_media_lan="#!/bin/sh\nsleep 4 &\necho ZEUS_STAGE=change\n")
