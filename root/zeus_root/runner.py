@@ -201,7 +201,8 @@ def script_matches(ctx, entry):
 def _staged(log_path, offset):
     """Whether the log, from offset on, holds a line that ends in ZEUS_STAGE=change (a CR before the newline too). A
     line that only ends in it counts too (review N5): a script that printed part of a line just before its stage line
-    still undoes a failure; reading too much as staged costs an undo, reading too little would skip one."""
+    still undoes a failure; reading too much as staged costs an undo, reading too little would skip one. For the same
+    reason a log that cannot be read counts as staged."""
     try:
         with open(log_path, "rb") as f:
             f.seek(offset)
@@ -209,7 +210,7 @@ def _staged(log_path, offset):
                 if line.rstrip(b"\r\n").endswith(STAGE_LINE):
                     return True
     except OSError:
-        return False
+        return True
     return False
 
 
@@ -251,9 +252,15 @@ def run_entry(ctx, entry, run, limit_s, log_path):
                 pass
             code = proc.wait()
         secs = round(time.monotonic() - t0, 3)
+        lost = False                  # a script that failed on a full disk may have lost its stage line too
+        if code != 0 or timed_out:
+            try:
+                os.write(fd, b"\n")
+            except OSError:
+                lost = True
     finally:
         os.close(fd)
-    return ScriptOutcome(code, _staged(log_path, offset), secs, timed_out, True)
+    return ScriptOutcome(code, lost or _staged(log_path, offset), secs, timed_out, True)
 
 
 def log_path(ctx, run):

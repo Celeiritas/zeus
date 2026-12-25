@@ -1,4 +1,5 @@
 """zeus-root keys, revoke, rebind, pause, resume and verify-log (root/zeus_root/commands.py, design §16.10)."""
+from dataclasses import replace
 import json
 import os
 from unittest import mock
@@ -51,6 +52,20 @@ class KeysTest(CommandCase):
         for argv in (["revoke"], ["revoke", "a", "b"], ["rebind", "a"], ["keys", "x"], ["pause", "x"], ["nothing"], []):
             with self.subTest(argv=argv):
                 self.assertEqual(self.cli(*argv)[0], 2)
+
+    def test_a_key_registered_while_the_owner_reads(self):
+        """It is shown and asked about too, never left working without a word."""
+        late = replace(self.phone.key, id=b"late" * 8, ref=canon.key_ref(b"late" * 8))
+
+        def slow_yes():
+            known = config.load_keys(self.ctx)
+            known[late.ref] = late
+            config.save_keys(self.ctx, known)
+            return "yes"
+        code, text = self.cli("revoke", "phone", answers=[slow_yes, "yes"])
+        self.assertEqual(code, 0)
+        self.assertIn("registered meanwhile", text)
+        self.assertEqual([k.ref for k in config.load_keys(self.ctx).values() if k.revoked is None and k.node_name == "phone"], [])
 
     def test_a_keys_file_that_does_not_read_back(self):
         (self.ctx.etc / "keys.json").write_text("{")

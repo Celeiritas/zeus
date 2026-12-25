@@ -68,31 +68,38 @@ def revoke(ctx, args, say):
     """revoke <key or device>: marks keys revoked, never deletes them, so verify-log can still find them. A device named by
     its name or id loses every key it has, also those registered under an older name; for one key by its ref the owner
     is asked about the rest of its device."""
-    titles, known = _titles(ctx), _keys(ctx)
-    chosen = _matching(known, args[0])
-    if not chosen:
-        raise Stop("no working key has that ref or device; `zeus-root keys` lists them")
-    devices = {k.node_id for k in chosen}
-    rest = [k for k in known.values() if k.revoked is None and k.node_id in devices and k not in chosen]
-    if rest and args[0] not in known:
-        chosen, rest = chosen + rest, []
-    say("This ends for good:")
-    for k in chosen:
-        say(_row(k, titles))
-    if not _yes(ctx, "End %s?" % ("it" if len(chosen) == 1 else "these %d keys" % len(chosen))):
-        raise Stop("you did not say yes, so nothing changed")
-    if rest:
-        say("The same device still has:")
-        for k in rest:
-            say(_row(k, titles))
-        if _yes(ctx, "End these too? (Say yes when the phone is lost.)"):
+    while True:
+        titles, known = _titles(ctx), _keys(ctx)
+        chosen = _matching(known, args[0])
+        if not chosen:
+            raise Stop("no working key has that ref or device; `zeus-root keys` lists them")
+        devices = {k.node_id for k in chosen}
+        rest = [k for k in known.values() if k.revoked is None and k.node_id in devices and k not in chosen]
+        if rest and args[0] not in known:
             chosen, rest = chosen + rest, []
-    with state.lock(ctx):
-        known = _keys(ctx)                          # again: the owner took a moment to read
+        shown = {k.ref for k in chosen + rest}
+        say("This ends for good:")
         for k in chosen:
-            if k.ref in known and known[k.ref].revoked is None:
-                known[k.ref] = replace(known[k.ref], revoked=iso(ctx, ctx.now()))
-        _save(ctx, known, say)
+            say(_row(k, titles))
+        if not _yes(ctx, "End %s?" % ("it" if len(chosen) == 1 else "these %d keys" % len(chosen))):
+            raise Stop("you did not say yes, so nothing changed")
+        if rest:
+            say("The same device still has:")
+            for k in rest:
+                say(_row(k, titles))
+            if _yes(ctx, "End these too? (Say yes when the phone is lost.)"):
+                chosen, rest = chosen + rest, []
+        with state.lock(ctx):
+            known = _keys(ctx)                          # again: the owner took a moment to read
+            late = [k for k in known.values() if k.revoked is None and k.ref not in shown
+                    and (k.node_id in devices or args[0] == k.node_name)]
+            if not late:
+                for k in chosen:
+                    if k.ref in known and known[k.ref].revoked is None:
+                        known[k.ref] = replace(known[k.ref], revoked=iso(ctx, ctx.now()))
+                _save(ctx, known, say)
+                break
+        say("Another key of that device was registered meanwhile, so nothing changed yet. Look again.")
     say("Ended: %s. The passkeys on the phone for these do nothing any more." % ", ".join(k.ref for k in chosen))
     if rest:
         say("STILL WORKING on that device: %s." % ", ".join(k.ref for k in rest))
